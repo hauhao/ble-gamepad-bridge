@@ -9,7 +9,7 @@
 - `jz_bridge.py`、`device_profiles.py`、`jz_audio_haptic.py`、`probe_device.py`
 - `haptic.ini`、`devices.ini`、`requirements.txt`
 - `install.bat`、`run.bat`、`calibrate.bat`、`启动桥接.vbs`、`停止桥接.vbs`
-- `jz_pad.ico`（使用 Pillow 绘制，未使用外部图标素材）
+- 托盘图标由 `jz_bridge.py` 使用 Pillow 运行时绘制，未使用外部图标素材
 
 ## 2. Python 依赖（通过 pip 安装，仓库不捆绑）
 

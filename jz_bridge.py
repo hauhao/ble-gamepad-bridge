@@ -125,141 +125,50 @@ ACTIVE_LAYOUT = None
 # 输入（依据 2023 拆机帖 + 实机）：普耀摇杆中心死区约 7%、无十字吸附；
 # 两个帝国线性扳机电位器顺滑精准；微动肩键/ABXY；两颗可编程背键；
 # 主控泰凌微 TLSR8271F512ET48（北通 2S 贴牌、START 云游戏定制）。
-# 软件死区匹配硬件 7%，并用径向平滑重映射代替硬截断，避免过阈值跳变与方形死区。
-DEADZONE = 0.07         # 摇杆径向死区（归一化 0~1，haptic.ini [input].stick_deadzone 可调）
+# 左右摇杆统一使用逐轴线性死区重映射：每根轴独立按 (|v|-dz)/(1-dz) 铺到 ±1，
+# 斜向推摇杆时两轴不再因径向半径互相牵制，满推每轴都能到头；死区匹配硬件约 7%，
+# 与同款手柄参考项目 missxueo/jzv3n-xbox-driver 的线性映射一致。
+DEADZONE = 0.07         # 左摇杆逐轴死区（归一化 0~1，haptic.ini [input].stick_deadzone 可调）
+STICK_GAMMA = 1.0       # 左摇杆响应指数（1.0=严格线性；haptic.ini [input].stick_gamma 可调）
+STICK_SMOOTH = 0.0      # 左摇杆一阶低通时间常数（秒，0=关闭无附加延迟）
+RIGHT_STICK_DEADZONE = 0.063   # 右摇杆逐轴死区（8/127，与 jzv3n-xbox-driver 一致；haptic.ini 可调）
+RIGHT_STICK_GAMMA = 1.0        # 右摇杆响应指数（1.0=严格线性；>1 中心更精细，<1 起步更灵敏）
+RIGHT_STICK_SMOOTH = 0.02      # 右摇杆一阶低通时间常数（秒，0=关闭；抹平 8bit 量化台阶）
 TRIGGER_MIN = 0         # 线性扳机零点校准（0~255，默认 0 保持原样）
 TRIGGER_MAX = 255       # 线性扳机满程校准（0~255，默认 255 保持原样）
 TRIGGER_DEADZONE = 0    # 线性扳机死区（0~20 /255，默认 0 保持电位器线性细腻）
 READ_TIMEOUT_MS = 50   # 读取等待超时（有数据立即返回，无数据每 50ms 醒一次）
-STALE_SILENCE = 60.0   # 活跃使用后静默超过该秒数且链路仍在：刷新手柄句柄
-                       # （原 20s 太容易被“看剧情/挂机”误触发：每次刷新会重开句柄并复位
-                       #  虚拟手柄，若恰在此时按键会感到一次“延迟/丢一下” → 放宽到 60s）
+STALE_SILENCE = 120.0  # 活跃使用后静默超过该秒数且链路仍在：刷新手柄句柄
+                       # （每次刷新会重开句柄并复位虚拟手柄，若恰在此时按键会感到一次
+                       #  “延迟/丢一下”；20s 太敏感，60s 在 GTA5 过场/挂机仍会误触发）
 READ_ERR_LIMIT = 3     # 连续读失败多少次判定为断开
 RUMBLE_ID = 0x20       # 旧协议震动报告 ID（HID 特征/输出报告兜底用）
-RUMBLE_STALE_STOP = 15.0  # 私有通道安全阀：超过该秒数没收到新的震动变化，自动写 0 停震
-#   说明：ViGEm 对“同值重复提交”会去重，游戏持续输出同一强度时回调只来一次，
-#   所以安全阀不能设太短（否则长震动会被误停）；设 15 秒兼顾防卡死与不误伤。
+RUMBLE_STALE_STOP = 8.0   # 私有通道安全阀：超过该秒数没收到新的震动回调，自动写 0 停震
+#   ViGEm 对“同值重复提交”会去重，但持续震动时 _on_rumble 每次回调都会 touch() 续期，
+#   因此 8 秒足够区分“持续同值震动”与“游戏已停震但最后一帧 0 丢失”。
 
-# ---- 触觉整形（把 Xbox 双马达信号映射到本机单 ERM 马达）----
-# 实测（2026-12-30，麦克风 600–3200Hz 频段 + 低频基频分析，相对环境基线）：
-#   1. 驱动字节 < 0x70 马达完全不转；0x70 起转，响度近似 dB 线性直到 0xFF 饱和
-#      （0x70→0dB，0x80→7dB，0x90→11dB，0xA0→14.5dB，0xFF→17.5dB，相对 0x70）。
-#      0xC0 已有 16.4dB，0xFF 只再多 1.1dB，但转速/频率高得多（振动基频随驱动升高）。
-#   2. 固件/马达起转需要连续驱动 ≥ 约 0.2 秒；短于 0.17 秒的脉冲基本被忽略
-#      （游戏常见的 20–60ms 细碎“嗒”声会整个丢失）。实测 ≥0.24 秒才稳定起转，
-#      取 0.24 秒（用户反馈 0.32 秒脉冲偏长，且实测 0.24 秒已能稳定起转）。
-#   3. 从满速降到 0x70 不会维持低速（会直接停），所以无法靠“迟滞”拿到更低转速。
-#   4. ERM 的振幅与频率被同一驱动电压绑死：没法像 PS5 双音圈/双转子那样让两路
-#      同时独立输出；也没有反向驱动/制动手段（协议只有 L/R 两个 0~255 字节）。
-#
-# 参照同类 ERM 手柄/软件的做法（2026-12-30 网络调研）：
-#   * Xbox / XInput：左=低频重马达（撞击、轰鸣），右=高频轻马达（路面、雨点、细碎）；
-#     8BitDo、GameSir、北通等双马达手柄都是按“握把左重右轻 + 扳机轻马达”分工，
-#     软件里给每颗马达单独的强度档位（北通智控还有“动态曲线”整体抬高低强度震感）。
-#   * Steam、RetroArch（Vibration Strength）、XOutput（Gain）都只提供全局强度缩放，
-#     不改变两路信号本身。
-#   * SDL 对蓝牙 Xbox 手柄的震动写入做“忙碌期+合并”限流（蓝牙约 50ms 一包），避免写太密
-#     压垮固件；Moonlight V+ 的触觉调度器同样做限流、去重与安全超时。
-#   * ERM 驱动器芯片才会用“过驱（overdrive）起转 + 反向制动（brake）”做清脆点按；
-#     本机协议无极性/方向控制，过驱 0xFF 60ms 实测亦无收益，所以只能靠最短脉冲保底。
-#   * PS5 DualSense（总标准）：左右握把各一颗音圈马达，按立体声 PCM 波形驱动，瞬态可做到
-#     10ms 级、频率与幅度独立、左右独立定位；拉弓这类交互是“短促尖峰 + 迅速衰减”，不是长嗡。
-#     本机双 ERM 无法做波形级还原，能对标的三点：瞬态收尾要快（不拖尾）、左右分工清楚、
-#     动态与延迟尽量贴近。（2026-12-30 检索确认：DualSense = 双音圈马达 + 自适应扳机）
-# 对策：
-#   - PS5 风格瞬态整形（第七轮，HAPTIC_SHAPING）：同一事件内跟踪峰值强度，输入从峰值衰减到
-#     HAPTIC_DECAY_CUT（55%）以下即视为事件结束、立刻停震。原本拉弓的 0.48s 衰减拖尾（34→6/255）
-#     加上零值后 0.24s 保底共约 0.72s 的长震 → 现约 0.24~0.26s 即收尾；持续稳定的纹理
-#     （雨点/持续轰鸣）峰值不减不会被打断。最短脉冲自事件开始计时（不再每帧刷新），
-#     不足 0.24s 的短促“嗒”声才补足到 0.24s。
-#   - 双马达分工（第六~七轮，实测左 106~239Hz 强而快；右 113~133Hz 弱而沉）：
-#     左握把（主/快）= 游戏全部信号（大+小合并曲线）；右握把（辅/沉）= large 低频重震动
-#     （right_gain=1.25 补偿右马达出力弱）+ 音频触觉次低频冲击（45~110Hz 正合右马达转速，
-#     也把左握把留给游戏细节）。两通道共享同一事件窗口/脉冲保底；haptic.ini `right=0` 可关。
-#   - 音频触觉层（jz_audio_haptic.py）默认下发到右握把（原先是与游戏取 max 挤在左握把）。
-#   - 写入限流：起震/停震边沿立刻写；非边沿（非零→非零）变化至少间隔
-#     HAPTIC_WRITE_MIN_INTERVAL 秒（SDL 思路，保护 BLE 链路）。
-#   - 映射曲线（2026-12-30 定稿：回到第一版，用户反馈“最舒服、有拉弓震动”）：
-#     x_s = s·(1 + 0.25·(1-s))，x = max(large, x_s)，x < 0.02 不震；否则
-#     db = 17.5 + 20·log10(x) 反查驱动表 → 0x70~0xFF。弱震动也以低速小幅度输出，
-#     不再把 0.25 以下整段砍掉（那会滤掉拉弓这类 30~70/255 的持续张力震动）。
-#     大/小马达共用同一曲线；small_tone=1 可把 小马达强制抬到 ≥0x88（默认关）。
-#   - 短脉冲保底：任何一次非零驱动至少保持 HAPTIC_MIN_PULSE 秒，把短促“嗒”声
-#     变成能被固件执行、能被手感受到的短震；快速连发会自然融合成连续震动。
-#   - 写入限流：起震/停震边沿立刻写；非边沿（非零→非零）变化至少间隔
-#     HAPTIC_WRITE_MIN_INTERVAL 秒再写（SDL 思路，保护 BLE 链路）。
-#   - 音频触觉层（jz_audio_haptic.py）：只对 45~110Hz 的冲击突增给脉冲（爆炸/重击），
-#     补上 XInput 给不了的大场面低频力度；不再做持续包络与高频点震。
-#   - 用户可调：同目录 haptic.ini，可调增益、门槛、最短脉冲、小马达分频开关、
-#     音频触觉开关与增益。
-#   - 2026-12-30 实测备注：按键延迟与“插着充电线”有关（拔线即恢复）；震动写入本身
-#     在空闲时 25~95ms 完成，桥接内部 HID→虚拟手柄 <1ms。
-HAPTIC_DRIVE_MIN = 0x70        # 实测最低可持续转动驱动值
-HAPTIC_DRIVE_MAX = 0xFF
-HAPTIC_MIN_PULSE = 0.24        # 单次非零驱动最短保持时间（秒，自事件开始计时；不再每帧刷新）
-HAPTIC_SHAPING = 1             # 1=PS5 风格瞬态整形（事件强度跌到峰值比例以下即收尾，不拖尾）；
-                               # 0=按游戏原始时长（旧行为：输入归零后再拖 min_pulse）
-HAPTIC_DECAY_CUT = 0.55        # 衰减截止比例（0.3~0.9）：事件强度跌到峰值的 55% 以下即结束
-HAPTIC_REARM = 0.90            # 衰减尾中再次触发需达到上一峰值的比例（防抖）
-HAPTIC_FLOOR = 0.02            # 游戏层噪声门（第一版值）：约 5/255 以下视为 0。
-                               # 第一版（仿 PS5 宽动态）实测手感最舒服且拉弓等中弱震动正常；
-                               # 第三轮曾抬到 0.25 扫掉 AC8 飞行常态小震动，但也把拉弓（常态
-                               # 30~72/255 的持续弓弦张力）大部分滤掉了 → 现恢复第一版。
-                               # 若觉得低强度背景震动偏多，可在 haptic.ini 调大 floor。
-HAPTIC_DB_MAX = 17.5           # 0xFF 相对 0x70 的实测 dB 增量
-HAPTIC_SMALL_BOOST = 0.25      # 小马达细节权重（第一版 HAPTIC_DETAIL_BOOST）：x_s = s·(1+0.25·(1-s))
-HAPTIC_SMALL_TONE = 0          # 1=小马达走高速段(≥0x88)；0=与大马达同曲线（第一版行为，默认）
-HAPTIC_GAIN = 1.0              # 全局强度增益（<1 柔和，>1 更强；haptic.ini 可调）
-HAPTIC_WRITE_DEADBAND = 3      # 连续变化的驱动差值小于该值不重发（限制 GATT 写入频率）
-HAPTIC_WRITE_MIN_INTERVAL = 0.04  # 非边沿（非零→非零）重写最小间隔（秒），保护 BLE 链路
-HAPTIC_AUDIO_DEADBAND = 14     # 音频触觉单独变化时的死区（驱动字节差，过滤持续音上的抖动）
-HAPTIC_AUDIO_MIN_INTERVAL = 0.12  # 音频触觉单独变化的最小写入间隔（秒），给游戏震动与按键输入让出通道
-HAPTIC_AUDIO_ENABLE = 0        # 音频触觉层开关（默认关闭，避免语音等非游戏音频误触；haptic.ini 可调）
-HAPTIC_AUDIO_GAIN = 1.0        # 音频触觉层增益（haptic.ini 可调）
-HAPTIC_RIGHT_ENABLE = 1        # 右握把辅助马达：1=跟随 large 低频重震动，0=关闭（只振左握把）
-HAPTIC_RIGHT_GAIN = 1.25       # 右握把辅助通道增益（右马达实测弱于左马达，默认 1.25 补偿）
-# --- 主机默认震动形态（参考 Xbox 360 XInput / PS4 DS4 线性震动）---
-# XInput 0~65535 直接对应马达占空比：低强度轻柔、无 dB 低端放大、无脉冲拉伸；
-# GTA5 驾驶时反复下发 19~126/255 的引擎/路面纹理，旧 dB 曲线把 5/255 就顶到
-# 0x70 起转、110/255 顶到 0x8B（右 0x95），且 0.24s 保底让脉冲连成频繁震动。
-# console 预设保留 0x70 作为物理最轻一档，用幂律曲线压低中低强度，并给中弱事件
-# 加最小静默间隔与密集抑制；强撞击（≥0.60）完全跳过限制。
-HAPTIC_PROFILE = "console"     # console（主机默认形态）| classic（第八版原 dB 曲线）
-CONSOLE_GAMMA = 2.6            # 强度曲线指数：低/中强度贴近 0x70，强事件才上 0xC0+
-CONSOLE_STRONG = 0.60          # 强事件门槛（约 153/255）：绕过冷却/密集抑制
-CONSOLE_COOLDOWN = 0.70        # 中弱事件结束后的最小静默间隔（秒）
-CONSOLE_CHATTER_WINDOW = 2.5   # 密集事件判定窗口（秒）
-CONSOLE_CHATTER_COUNT = 3      # 窗口内事件数达此值进入密集抑制
-CONSOLE_CHATTER_GAIN = 0.45    # 密集事件强度衰减（仅 <CONSOLE_STRONG）
-CONSOLE_RIGHT_FLOOR = 0.50     # 右握把只在 large 达此强度以上参与（约 128/255）
+# ---- 震动：线性直通（详见 jz_rumble.py）----
+# 实测：驱动字节 < 0x70 马达不转；0x70 起转后随字节连续增强。
+# 参照同款手柄开源项目 nmb0725/JD-jzv3n-gamepad（VID 0x20BC/PID 0x505E）与
+# Linux hid-betopff：XInput large/small 一对一线性映射到左右马达，仅在变化时
+# 写帧，不做低端 dB 放大、事件整形、脉冲保底或冷却。起震门槛默认 110/255
+# （仅略低于硬件 0x70 起转字节），滤掉 GTA5 驾驶时 19~109 的引擎/路面底噪，
+# 同时保留《时之笛》等游戏中 110~150 的中等强度反馈；无人为低端放大。
+from jz_rumble import RUMBLE_CONFIG, MOTOR_ON_BYTE, map_rumble, should_write
+
 AUDIO_STALE = 0.8              # 音频触觉层超过该秒数没更新则视为 0
-IDLE_ZERO_INTERVAL = 0.0       # 空闲周期补写零帧：禁用。
-#   实测每秒重复写零帧会在 JZ-V3N 上引发周期性自行震动与 BLE 链路抖动；
-#   停震保障改由「连接清零重试 + 写失败保留未确认状态持续重试 + 退出零帧」承担，
-#   不再在空闲时对固件做无谓的周期写入。
-RESIDUAL_RUMBLE_LIMIT = 20.0   # 目标值连续不变超过该秒数视为驱动残留，强制停震
+HAPTIC_AUDIO_ENABLE = RUMBLE_CONFIG.audio_enabled
 DISABLE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "disable.flag")
                                # 紧急熔断文件：存在时桥接拒绝启动，防止异常自启导致持续震动
 
-# 实测驱动 → 相对 0x70 的 dB（单调化后的表，用于反查驱动值）
-_HAPTIC_CURVE = (
-    (0x70, 0.0), (0x74, 2.6), (0x78, 3.8), (0x7C, 5.8), (0x80, 7.0),
-    (0x88, 9.6), (0x90, 11.0), (0xA0, 14.5), (0xB0, 15.6), (0xC0, 16.4),
-    (0xE0, 17.0), (0xFF, 17.5),
-)
-
 
 def _load_haptic_ini():
-    """读取同目录 haptic.ini（可选），覆盖上面的默认参数；返回生效的 {键: 值}。"""
-    global HAPTIC_GAIN, HAPTIC_FLOOR, HAPTIC_MIN_PULSE, HAPTIC_SMALL_TONE
-    global HAPTIC_AUDIO_ENABLE, HAPTIC_AUDIO_GAIN, HAPTIC_RIGHT_ENABLE, HAPTIC_RIGHT_GAIN
-    global HAPTIC_SHAPING, HAPTIC_DECAY_CUT
-    global HAPTIC_PROFILE, CONSOLE_GAMMA, CONSOLE_STRONG, CONSOLE_COOLDOWN
-    global CONSOLE_CHATTER_WINDOW, CONSOLE_CHATTER_COUNT, CONSOLE_CHATTER_GAIN
-    global CONSOLE_RIGHT_FLOOR
-    global DEADZONE, TRIGGER_MIN, TRIGGER_MAX, TRIGGER_DEADZONE
+    """读取同目录 haptic.ini 的输入校准项（震动项由 jz_rumble.py 解析）。"""
+    global DEADZONE, STICK_GAMMA, STICK_SMOOTH
+    global RIGHT_STICK_DEADZONE, RIGHT_STICK_GAMMA, RIGHT_STICK_SMOOTH
+    global TRIGGER_MIN, TRIGGER_MAX, TRIGGER_DEADZONE
+    applied = dict(RUMBLE_CONFIG.applied)
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "haptic.ini")
-    applied = {}
     try:
         import configparser
         cp = configparser.ConfigParser(inline_comment_prefixes=("#", ";"))
@@ -276,58 +185,24 @@ def _load_haptic_ini():
             applied["%s.%s" % (sec, key)] = v
             return v
 
-        v = val("game", "gain", 0.4, 2.5)
-        if v is not None:
-            HAPTIC_GAIN = v
-        v = val("game", "floor", 0.005, 0.6)
-        if v is not None:
-            HAPTIC_FLOOR = v
-        v = val("game", "min_pulse", 0.16, 0.6)
-        if v is not None:
-            HAPTIC_MIN_PULSE = v
-        v = val("game", "small_tone", 0, 1, True)
-        if v is not None:
-            HAPTIC_SMALL_TONE = v
-        v = val("game", "right", 0, 1, True)
-        if v is not None:
-            HAPTIC_RIGHT_ENABLE = v
-        v = val("game", "right_gain", 0.4, 2.5)
-        if v is not None:
-            HAPTIC_RIGHT_GAIN = v
-        v = val("game", "shape", 0, 1, True)
-        if v is not None:
-            HAPTIC_SHAPING = v
-        v = val("game", "decay_cut", 0.3, 0.9)
-        if v is not None:
-            HAPTIC_DECAY_CUT = v
-        try:
-            p = cp.get("game", "profile").strip().lower()
-            if p in ("console", "classic"):
-                HAPTIC_PROFILE = p
-                applied["game.profile"] = p
-        except Exception:
-            pass
-        v = val("game", "console_gamma", 1.2, 4.0)
-        if v is not None:
-            CONSOLE_GAMMA = v
-        v = val("game", "console_cooldown", 0.0, 2.0)
-        if v is not None:
-            CONSOLE_COOLDOWN = v
-        v = val("game", "console_chatter_gain", 0.0, 1.0)
-        if v is not None:
-            CONSOLE_CHATTER_GAIN = v
-        v = val("game", "console_right_floor", 0.05, 0.9)
-        if v is not None:
-            CONSOLE_RIGHT_FLOOR = v
-        v = val("audio", "enable", 0, 1, False)
-        if v is not None:
-            HAPTIC_AUDIO_ENABLE = v
-        v = val("audio", "gain", 0.4, 2.5)
-        if v is not None:
-            HAPTIC_AUDIO_GAIN = v
         v = val("input", "stick_deadzone", 0.0, 0.25)
         if v is not None:
             DEADZONE = v
+        v = val("input", "stick_gamma", 0.5, 2.0)
+        if v is not None:
+            STICK_GAMMA = v
+        v = val("input", "stick_smooth", 0.0, 0.10)
+        if v is not None:
+            STICK_SMOOTH = v
+        v = val("input", "right_stick_deadzone", 0.0, 0.25)
+        if v is not None:
+            RIGHT_STICK_DEADZONE = v
+        v = val("input", "right_stick_gamma", 0.5, 2.0)
+        if v is not None:
+            RIGHT_STICK_GAMMA = v
+        v = val("input", "right_stick_smooth", 0.0, 0.10)
+        if v is not None:
+            RIGHT_STICK_SMOOTH = v
         v = val("input", "trigger_min", 0, 255, True)
         if v is not None:
             TRIGGER_MIN = v
@@ -340,109 +215,6 @@ def _load_haptic_ini():
     except Exception:
         pass
     return applied
-
-
-def _drive_for_db(db):
-    """把目标 dB（相对 0x70）反查成驱动字节（分段线性插值）。"""
-    if db <= 0.0:
-        return HAPTIC_DRIVE_MIN
-    prev_d, prev_db = _HAPTIC_CURVE[0]
-    for d, v in _HAPTIC_CURVE[1:]:
-        if db <= v:
-            return int(round(prev_d + (d - prev_d) * (db - prev_db) / (v - prev_db)))
-        prev_d, prev_db = d, v
-    return HAPTIC_DRIVE_MAX
-
-
-def _haptic_t(x):
-    """归一化强度 x(0~1) → 门槛以上的对数感知位置 t(0~1)；低于门槛返回 None。"""
-    if x < HAPTIC_FLOOR:
-        return None
-    if x >= 1.0:
-        return 1.0
-    return math.log(x / HAPTIC_FLOOR) / math.log(1.0 / HAPTIC_FLOOR)
-
-
-def _console_drive(x):
-    """主机默认形态：XInput 强度 → 驱动字节（0 或 0x70~0xFF）。
-
-    Xbox 360 / PS4 的 XInput 震动是无低端放大的线性占空比；本机 ERM 驱动字节
-    <0x70 不转，故以 0x70 为最轻一档、用幂律 x^CONSOLE_GAMMA 分配剩余动态：
-      (19,39)→0x70、(34,34)→0x70、(110,0)→0x7B、(0,79)→0x77、
-      (254,119)→0xFD。中弱驾驶纹理贴近最轻档，强撞击才拉满，动态明显拉开。
-    """
-    if x < HAPTIC_FLOOR:
-        return 0
-    t = ((min(1.0, x) - HAPTIC_FLOOR) / (1.0 - HAPTIC_FLOOR)) ** CONSOLE_GAMMA
-    return int(round(HAPTIC_DRIVE_MIN + (HAPTIC_DRIVE_MAX - HAPTIC_DRIVE_MIN) * t))
-
-
-def haptic_drive(large, small):
-    """Xbox 大/小马达强度（0~255）→ 本机马达驱动字节（0 或 0x70~0xFF）。
-
-    恢复第一版（仿 PS5 宽动态、用户反馈“最舒服且有拉弓震动”）的映射：
-      x_s = s·(1 + 0.25·(1-s))；x = max(l, x_s)；x < HAPTIC_FLOOR 不震；
-      否则 db = 17.5 + 20·log10(x)，再反查实测驱动表（0x70~0xFF）。
-    即弱信号也会给 0x70 附近的小震动（不再把 0.25 以下整段砍掉），
-    大/小马达共用同一曲线；可选 small_tone=1 把小马达抬到 0x88 以上（默认关）。
-    """
-    l = max(0, min(255, int(large))) / 255.0
-    s = max(0, min(255, int(small))) / 255.0
-    if HAPTIC_GAIN != 1.0:
-        l = min(1.0, l * HAPTIC_GAIN)
-        s = min(1.0, s * HAPTIC_GAIN)
-    xs = s * (1.0 + HAPTIC_SMALL_BOOST * (1.0 - s)) if s > 0 else 0.0
-    if xs > 1.0:
-        xs = 1.0
-    if HAPTIC_PROFILE == "console":
-        return _console_drive(l if l >= xs else xs)
-    d = 0
-    if l >= HAPTIC_FLOOR:
-        d = _drive_for_db(HAPTIC_DB_MAX + 20.0 * math.log10(l))
-    if xs >= HAPTIC_FLOOR:
-        db = HAPTIC_DB_MAX + 20.0 * math.log10(xs)
-        if HAPTIC_SMALL_TONE:
-            db = max(db, 9.6)
-        ds = _drive_for_db(db)
-        if ds > d:
-            d = ds
-    return d
-
-
-def haptic_strength(large, small):
-    """游戏层归一化强度（0~1，含增益与细节抬升）；低于门槛返回 0。用于瞬态整形峰值跟踪。"""
-    l = max(0, min(255, int(large))) / 255.0
-    s = max(0, min(255, int(small))) / 255.0
-    if HAPTIC_GAIN != 1.0:
-        l = min(1.0, l * HAPTIC_GAIN)
-        s = min(1.0, s * HAPTIC_GAIN)
-    xs = s * (1.0 + HAPTIC_SMALL_BOOST * (1.0 - s)) if s > 0 else 0.0
-    if xs > 1.0:
-        xs = 1.0
-    v = l if l >= xs else xs
-    return v if v >= HAPTIC_FLOOR else 0.0
-
-
-def haptic_right(large):
-    """右握把马达（辅助通道）驱动：只跟随 large（低频重震动）。
-
-    实测右马达转速低（≈111~133Hz）、出力弱，适合做“低沉厚度”而不是细碎纹理；
-    只有 large 明显高于门槛才驱动，避免小纹理把它变成常震底噪。
-    返回 0 或 0x70~0xFF。
-    """
-    if not HAPTIC_RIGHT_ENABLE:
-        return 0
-    l = max(0, min(255, int(large))) / 255.0
-    if HAPTIC_PROFILE == "console":
-        # 主机默认形态：右马达不放大、只在明确重震时参与，避免驾驶时双手同震
-        if l < CONSOLE_RIGHT_FLOOR:
-            return 0
-        return _console_drive(l)
-    if HAPTIC_RIGHT_GAIN != 1.0:
-        l = min(1.0, l * HAPTIC_RIGHT_GAIN)
-    if l < HAPTIC_FLOOR:
-        return 0
-    return _drive_for_db(HAPTIC_DB_MAX + 20.0 * math.log10(l))
 
 
 HAPTIC_INI = _load_haptic_ini()
@@ -570,27 +342,36 @@ def parse_report(data):
     return btns, ax, (lt, rt)
 
 
-def _radial_stick(b0, b1):
-    """一对 int8 摇杆轴 -> 径向平滑死区 + 重映射后的 (x, y)。
+def _axis_stick(b0, b1, dz, gamma=1.0):
+    """逐轴线性死区重映射 -> (x, y)（左右摇杆统一使用）。
 
-    拆机/实测硬件中心死区约 7%、无十字吸附。按向量模长 r 判定死区，
-    超出后按 (r-dz)/(1-dz) 等比重映射：方向不失真（无十字吸附），
-    也不会像逐轴硬截断那样在阈值处突然跳到 0.10。
+    每根轴独立按 (|v|-dz)/(1-dz) 线性铺到 ±1：斜向推摇杆时 X/Y 不会因
+    径向半径互相牵制（无“越偏斜越慢”的耦合感），响应严格线性、满推每轴
+    都能到头。参考 missxueo/jzv3n-xbox-driver 的线性映射。
     """
-    x = _s8(b0) / 127.0
-    y = _s8(b1) / 127.0
-    dz = DEADZONE
-    r = math.hypot(x, y)
-    if r <= dz or r <= 0.0:
-        return 0.0, 0.0
-    if r > 1.0:                 # 对角满推收回到单位圆，避免斜向超出量程
-        x /= r
-        y /= r
-        r = 1.0
-    scale = (r - dz) / ((1.0 - dz) * r)
-    x *= scale
-    y *= scale
-    return max(-1.0, min(1.0, x)), max(-1.0, min(1.0, y))
+    def _one(b):
+        v = _s8(b) / 127.0
+        a = abs(v)
+        if a <= dz or a <= 0.0:
+            return 0.0
+        u = (a - dz) / (1.0 - dz)
+        if gamma != 1.0:
+            u = u ** gamma
+        return math.copysign(min(1.0, u), v)
+
+    return _one(b0), _one(b1)
+
+
+def _smooth_pair(pair, prev, prev_ts, tau, now):
+    """可选一阶低通：抹平 8bit 量化台阶；BLE 突发/长间隔后直接跟随新值。"""
+    if tau <= 0.0:
+        return pair, prev_ts
+    x, y = pair
+    if prev_ts <= 0.0 or now - prev_ts > 0.25:
+        return (x, y), now
+    a = 1.0 - math.exp(-max(now - prev_ts, 0.004) / tau)
+    return (prev[0] + (x - prev[0]) * a,
+            prev[1] + (y - prev[1]) * a), now
 
 
 def _norm_trigger(v):
@@ -752,8 +533,12 @@ class Col01Monitor(threading.Thread):
     """后台读取 Col01 的 Play 键，映射到 Xbox Guide / DS4 PS。
 
     Col01 与 Col03 是两个独立 HID 集合，hidapi 单次只能阻塞读一个句柄；
-    用 100ms 超时的独立线程读取，不影响 Col03 的 <1ms 输入转发延迟。
+   但两者共享同一条 BLE 链路。每轮读完必须主动让出 0.30s，进一步压低 Col01
+   对 BLE HID 空口的占用，把 Col03 的游戏输入包延迟降到最低。
+    Play 键是系统键，≤0.45s 响应完全够用，游戏输入保持 <1ms 转发。
     """
+
+    POLL_GAP = 0.30
 
     def __init__(self, bridge):
         super().__init__(daemon=True)
@@ -776,6 +561,7 @@ class Col01Monitor(threading.Thread):
                     data = h.read(16, timeout_ms=100)
                     if data:
                         self.bridge.set_col01_report(data)
+                    self._stop.wait(self.POLL_GAP)
             except Exception:
                 pass
             finally:
@@ -894,9 +680,7 @@ class RumbleLink(threading.Thread):
     """后台线程：用 WinRT GATT 客户端向 7312 写震动帧 02 08 L R 00 00。
 
     - submit(large, small)：游戏给的大/小马达强度（0~255，线程安全、不阻塞），
-      由后台线程经 haptic_drive() 做触觉整形后下发；值没变化时不重复写。
-    - 短脉冲保底：任何非零驱动至少保持 HAPTIC_MIN_PULSE 秒，避免游戏里
-      20~60ms 的细碎震动被固件直接吞掉（实测固件需连续驱动 ≥0.2s 才起转）。
+      由后台线程经 map_rumble() 一对一线性映射到左右马达，仅在变化时写帧。
     - 固件不会自动停震：游戏停发震动超过 RUMBLE_STALE_STOP 秒，看门狗自动
       写 0 停震；桥接退出/手柄断开时也会补发 0。
     - 断线（手柄休眠）后自动退避重连；重连成功会强制重发当前非零目标值。
@@ -906,6 +690,8 @@ class RumbleLink(threading.Thread):
     CHR = "00007312-0000-1000-8000-00805f9b34fb"
     # 优雅停止标志文件：由 停止桥接.vbs 创建；桥接轮询到后先写 0 停震再退出
     STOP_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stop.flag")
+    # 紧急停震标志文件：放入 zero.flag 即连发 3 帧零帧（不退出桥接）
+    ZERO_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "zero.flag")
 
     def __init__(self, log_fn=None):
         super().__init__(daemon=True)
@@ -918,21 +704,14 @@ class RumbleLink(threading.Thread):
         self._game_ts = 0.0          # 当前游戏目标值最近一次变化的时间（调试测延迟用）
         self._audio = 0.0            # 音频触觉层最新包络 0~1（来自 jz_audio_haptic）
         self._audio_ts = 0.0
-        self._ep_on = False          # 当前是否处于一个有效震动事件（瞬态整形）
-        self._ep_start = 0.0         # 事件开始时间（最短脉冲从此刻计时）
-        self._peak = 0.0             # 本事件（或刚结束事件）的峰值归一化强度
-        self._hold_l = 0             # 事件保底期保持的驱动值（左/右）
-        self._hold_r = 0
-        self._r_hold = 0             # 右握把自身的短时保持（避免 large 短暂过零导致右马达闪烁写入）
-        self._r_until = 0.0
-        self._event_times = deque()  # 近期事件起点（console 密集事件抑制）
-        self._cooldown_until = 0.0   # 中弱事件结束后的静默截止时刻
-        self._event_strong = False   # 当前/上一个事件是否为强事件
         self._out = (0, 0)           # 当前下发的 (左,右) 驱动字节；(-1,-1) 表示重连后必须重发
         self._out_since = 0.0        # 当前驱动开始/最近一次变化的时间
+        self._zero_confirm = 0       # 停震后待补发的确认零帧数（防固件丢包/残留）
+        self._zero_next = 0.0        # 下一帧确认零帧的最早时间
         self._last_audio_write = 0.0 # 上一次音频触觉驱动写入的时间（限流用）
         self._last_zero_err = 0.0    # 上一次零帧写入失败日志时间（限流）
         self._last_audit = 0.0       # 上一次非零震动写入审计日志时间（限流）
+        self._last_slow_log = 0.0    # 上一次 GATT 写入偏慢日志时间（限流）
         self._last_err_log = 0.0     # 上一次 GATT 异常日志时间（限流）
         self._last_err_key = ""
         self._ready = False
@@ -984,8 +763,6 @@ class RumbleLink(threading.Thread):
             v = 0.0
         elif v > 1.0:
             v = 1.0
-        if HAPTIC_AUDIO_GAIN != 1.0:
-            v = min(1.0, v * HAPTIC_AUDIO_GAIN)
         with self._lock:
             changed = abs(v - self._audio) > 1e-3
             self._audio = v
@@ -1039,6 +816,7 @@ class RumbleLink(threading.Thread):
                 except asyncio.TimeoutError:
                     raise RuntimeError("%s 超时(%.1fs)" % (name, timeout))
 
+            fail_backoff = 1.5   # 连续失败时退避，避免反复 GATT 枚举占满蓝牙栈、拖慢 HID 输入
             while not self._stop.is_set():
                 with self._lock:
                     addr = self._addr
@@ -1067,23 +845,44 @@ class RumbleLink(threading.Thread):
                     sess = await aw(GattSession.from_device_id_async(dev.bluetooth_device_id),
                                     5.0, "建立 GattSession")
                     sess.maintain_connection = True
-                    res = await aw(dev.get_gatt_services_async(BluetoothCacheMode.UNCACHED),
-                                   8.0, "枚举 GATT 服务")
+                    # 先查系统缓存，避免每次重连都做空口 GATT 发现（会与 HID 输入包争抢、
+                    # 在链路抖动时直接超时）；缓存里没有 7310 再回退到 UNCACHED 发现。
                     svc = None
-                    for s in res.services:
-                        if str(s.uuid).startswith("00007310"):
-                            svc = s
+                    for mode, timeout in ((BluetoothCacheMode.CACHED, 3.0),
+                                          (BluetoothCacheMode.UNCACHED, 8.0)):
+                        try:
+                            res = await aw(dev.get_gatt_services_async(mode),
+                                           timeout, "枚举 GATT 服务")
+                        except Exception:
+                            if mode == BluetoothCacheMode.UNCACHED:
+                                raise
+                            continue
+                        for s in res.services:
+                            if str(s.uuid).startswith("00007310"):
+                                svc = s
+                                break
+                        if svc is not None:
                             break
                     if svc is None:
-                        raise RuntimeError("service 7310 not found (services=%d)" % len(res.services))
-                    cr = await aw(svc.get_characteristics_async(BluetoothCacheMode.UNCACHED),
-                                  8.0, "枚举 GATT 特征")
-                    for c in cr.characteristics:
-                        if str(c.uuid).startswith("00007312"):
-                            ch = c
+                        raise RuntimeError("service 7310 not found")
+                    for mode, timeout in ((BluetoothCacheMode.CACHED, 3.0),
+                                          (BluetoothCacheMode.UNCACHED, 8.0)):
+                        try:
+                            cr = await aw(svc.get_characteristics_async(mode),
+                                          timeout, "枚举 GATT 特征")
+                        except Exception:
+                            if mode == BluetoothCacheMode.UNCACHED:
+                                raise
+                            continue
+                        for c in cr.characteristics:
+                            if str(c.uuid).startswith("00007312"):
+                                ch = c
+                                break
+                        if ch is not None:
                             break
                     if ch is None:
                         raise RuntimeError("characteristic 7312 not found")
+                    fail_backoff = 1.5
                     # 新连接的第一包可能被固件吃掉：先发个查询包热身
                     try:
                         await aw(ch.write_value_with_result_async(buf(b"\x12BAT")),
@@ -1093,14 +892,20 @@ class RumbleLink(threading.Thread):
                     await asyncio.sleep(0.05)
                     # 固件不会自动停震：若上一次桥接异常退出/被强杀时马达仍在转，
                     # 重连后必须立刻显式写全 0 帧把它停掉，否则手柄会一直震个不停。
-                    # 失败要重试并记录：若清零未确认，主循环会持续补写零帧直到成功。
+                    # 连发 3 帧（间隔 80ms）：
+                    #   单帧 GATT 写入收到应答也可能被固件状态机吞掉，多帧确认能纠正残留；
+                    #   仅在连接/停震瞬间补发，非周期写入，不会导致“周期性自行震动”。
+                    zero_frame = bytes((0x02, 0x08, 0, 0, 0, 0))
                     zero_ok = False
-                    for _ in range(4):
+                    for i in range(6):
                         try:
-                            await aw(ch.write_value_with_result_async(
-                                buf(bytes((0x02, 0x08, 0, 0, 0, 0)))), 3.0, "清零写入")
+                            await aw(ch.write_value_with_result_async(buf(zero_frame)),
+                                     3.0, "清零写入")
                             zero_ok = True
-                            break
+                            if i < 2:
+                                await asyncio.sleep(0.08)
+                            else:
+                                break
                         except Exception as e:
                             log("[震动] 连接清零写入失败（重试）：%r" % (e,))
                             await asyncio.sleep(0.08)
@@ -1109,16 +914,8 @@ class RumbleLink(threading.Thread):
                     with self._lock:
                         self._out = (-1, -1)       # 就绪后强制重发当前目标值
                         self._out_since = 0.0
-                    self._ep_on = False
-                    self._ep_start = 0.0
-                    self._peak = 0.0
-                    self._hold_l = 0
-                    self._hold_r = 0
-                    self._r_hold = 0
-                    self._r_until = 0.0
-                    self._event_times.clear()
-                    self._cooldown_until = 0.0
-                    self._event_strong = False
+                        self._zero_confirm = 0
+                        self._zero_next = 0.0
                     self._ready = True
                     next_stop_check = time.time()
                     self._log_state("ready", "[震动] 私有 GATT 通道就绪（7310/7312），震动可用。")
@@ -1142,160 +939,74 @@ class RumbleLink(threading.Thread):
                                     STOP.set()
                                     self._stop.set()
                                     break
+                                if os.path.exists(self.ZERO_FILE):
+                                    os.remove(self.ZERO_FILE)
+                                    with self._lock:
+                                        self._game = (0, 0)
+                                        self._audio = 0.0
+                                        self._last_set = time.time()
+                                    self._zero_confirm = 3
+                                    self._zero_next = now
+                                    log("[震动] 收到紧急停震请求，连发零帧纠正固件状态。")
                             except Exception:
                                 pass
                         with self._lock:
                             large, small = self._game
                             last_set = self._last_set
-                            game_ts = self._game_ts
                             audio = self._audio
                             audio_ts = self._audio_ts
                             if now - last_set > RUMBLE_STALE_STOP:
-                                # 看门狗：长时间没更新则停震（并清掉旧目标，避免下次误触发）
+                                # 看门狗：长时间没收到游戏震动回调则停震（并清掉旧目标）
                                 if self._game != (0, 0):
                                     self._game = (0, 0)
                                     self._last_set = now
                                 large = small = 0
-                            elif (large, small) != (0, 0) and now - game_ts > RESIDUAL_RUMBLE_LIMIT:
-                                # 驱动残留保护：虚拟手柄/驱动回放旧震动且强度长期一字不变时，
-                                # touch() 会不断续期看门狗，必须按“目标值变化时间”强制停震。
-                                log("[震动] 检测到长时间不变的残留震动目标，强制停震。")
-                                self._game = (0, 0)
-                                self._last_set = now
-                                large = small = 0
                             if audio > 0.0 and now - audio_ts > AUDIO_STALE:
-                                # 音频触觉线程停了或长时间无回调：清掉残留目标
                                 self._audio = 0.0
                                 audio = 0.0
-                        # 游戏震动层：左握把（主/快）= 合并曲线；右握把（辅/沉）= large 低频
-                        # PS5 风格瞬态整形：跟踪事件峰值，强度衰减到峰值*DECAY_CUT 即收尾，
-                        # 不再把拉弓这类衰减尾震满整段 + 保底拖尾；稳定纹理（雨点等）不受影响。
-                        raw = haptic_strength(large, small)
-                        strong = raw >= CONSOLE_STRONG
-                        if HAPTIC_PROFILE == "console":
-                            # 主机默认形态的节奏控制：Xbox 360 / PS4 对引擎/路面这类
-                            # 反复出现的中弱纹理不会逐个拉成强脉冲；这里给中弱事件加
-                            # 最小静默间隔，并在密集事件窗口内进一步压低强度；
-                            # 强撞击（>=CONSOLE_STRONG）完全绕过，保持即时反馈。
-                            while (self._event_times
-                                   and now - self._event_times[0] > CONSOLE_CHATTER_WINDOW):
-                                self._event_times.popleft()
-                            if len(self._event_times) >= CONSOLE_CHATTER_COUNT and not strong:
-                                large = int(large * CONSOLE_CHATTER_GAIN)
-                                small = int(small * CONSOLE_CHATTER_GAIN)
-                                raw = haptic_strength(large, small)
-                            if (not self._ep_on and raw > 0 and not strong
-                                    and now < self._cooldown_until):
-                                raw = 0.0
-                        was_on = self._ep_on
-                        active = False
-                        if not HAPTIC_SHAPING:
-                            if raw > 0.0:
-                                active = True
-                                if not self._ep_on:
-                                    self._ep_on = True
-                                    self._ep_start = now
-                            elif self._ep_on and now - self._ep_start >= HAPTIC_MIN_PULSE:
-                                self._ep_on = False
-                        elif raw <= 0.0:
-                            if self._ep_on and now - self._ep_start >= HAPTIC_MIN_PULSE:
-                                self._ep_on = False
-                            if not self._ep_on:
-                                self._peak = 0.0
-                        elif not self._ep_on:
-                            # 新事件：无历史峰值，或强度回到上一峰值的 REARM 以上才触发（衰减尾防抖）
-                            if self._peak <= 0.0 or raw >= self._peak * HAPTIC_REARM:
-                                self._ep_on = True
-                                self._ep_start = now
-                                self._peak = raw
-                                active = True
-                        elif (raw < self._peak * HAPTIC_DECAY_CUT
-                              and now - self._ep_start >= HAPTIC_MIN_PULSE):
-                            # 已从峰值衰减到截止比例以下：视为事件结束，立即停震（PS5 式短促收尾）
-                            self._ep_on = False
-                        else:
-                            if raw > self._peak:
-                                self._peak = raw
-                            active = True
-                        if self._ep_on and not was_on:
-                            self._event_times.append(now)
-                            self._event_strong = strong
-                        elif not self._ep_on and was_on:
-                            if HAPTIC_PROFILE == "console" and not self._event_strong:
-                                self._cooldown_until = now + CONSOLE_COOLDOWN
-                            self._r_hold = 0
-                            self._r_until = 0.0
-                        if active:
-                            gl = haptic_drive(large, small)
-                            gr = haptic_right(large)
-                            if gr > 0:
-                                self._r_hold = gr
-                                self._r_until = now + HAPTIC_MIN_PULSE
-                            elif now < self._r_until:
-                                # large 短暂过零（如拉弓衰减段 25→0 的波动）不让右握把反复闪烁写入
-                                gr = self._r_hold
-                            self._hold_l, self._hold_r = gl, gr
-                        elif self._ep_on:
-                            # 最短脉冲保底：事件已开始但输入已归零/切出，保持到 min_pulse 满
-                            gl, gr = self._hold_l, self._hold_r
-                        else:
-                            gl = gr = 0
-                        # 音频触觉层：系统声音的低频冲击（0~1）→ 右握把（慢/沉马达），
-                        # 不再与游戏细节挤在左握把上
-                        a = 0
-                        if audio >= HAPTIC_FLOOR:
-                            a = _drive_for_db(HAPTIC_DB_MAX + 20.0 * math.log10(audio))
-                            # 量化到 4 字节步进：连续音频的微小抖动不反复写 GATT
-                            a = (a & ~0x03)
-                            if a < HAPTIC_DRIVE_MIN:
-                                a = HAPTIC_DRIVE_MIN
-                        wl = gl
-                        wr = gr if gr >= a else a
-                        if self._out[0] >= 0:
-                            pl, pr = self._out
-                        else:
-                            pl, pr = 0, 0
-                        need = (wl, wr) != (pl, pr)
-                        if self._out[0] < 0 and wl == 0 and wr == 0:
-                            # 尚未确认硬件已停震：必须补写零帧，不能因目标 (0,0) 与占位值相同而跳过
+                        # 线性直通：large -> 左握把，small -> 右握把，无放大/整形/脉冲拉伸
+                        wl, wr = map_rumble(large, small, audio)
+                        pl, pr = (0, 0) if self._out[0] < 0 else self._out
+                        audio_only = (RUMBLE_CONFIG.audio_enabled and audio > 0.0
+                                      and wr > pr and wl == pl)
+                        need = should_write((wl, wr), self._out, now, self._out_since,
+                                            RUMBLE_CONFIG, audio_only)
+                        if wl or wr:
+                            # 新非零目标：取消待补发的确认零帧
+                            self._zero_confirm = 0
+                        elif self._zero_confirm > 0 and now >= self._zero_next:
+                            # 停震确认：Event-driven 补写 2~3 帧零帧，纠正固件丢包/
+                            # 状态机残留导致的持续震动（不是周期零帧，不会自行触发震动）
                             need = True
-                        elif (IDLE_ZERO_INTERVAL > 0 and wl == 0 and wr == 0
-                              and now - self._out_since >= IDLE_ZERO_INTERVAL):
-                            # 空闲周期零帧保底：即使之前写过 0，也定期补写，防固件丢包/状态残留
-                            need = True
-                        edge = ((pl == 0) != (wl == 0)) or ((pr == 0) != (wr == 0))
-                        if need and not edge and (wl or wr):
-                            # 非零且非边沿才限流；起震/停震边沿与零帧保底一律立即写。
-                            # 参照 SDL 对蓝牙 Xbox 手柄震动的做法，写太密会压垮固件/挤占 BLE 事件。
-                            if now - self._out_since < HAPTIC_WRITE_MIN_INTERVAL:
-                                need = False
-                            elif a > gr and wl == pl:
-                                # 音频层单独变化（只在右握把）：大死区 + 最小间隔限流，
-                                # 避免持续音上的细小抖动写满 GATT 通道、拖慢游戏震动
-                                if (abs(wl - pl) < HAPTIC_AUDIO_DEADBAND
-                                        or now - self._last_audio_write < HAPTIC_AUDIO_MIN_INTERVAL):
-                                    need = False
-                            elif max(abs(wl - pl), abs(wr - pr)) < HAPTIC_WRITE_DEADBAND:
-                                # 游戏层变化：小死区即可，保证跟手
-                                need = False
                         if need:
                             frame = bytes((0x02, 0x08, wl, wr, 0x00, 0x00))
                             t_w0 = time.time()
                             try:
                                 await aw(ch.write_value_with_result_async(buf(frame)), 3.0, "震动写入")
+                                cost_ms = int((time.time() - t_w0) * 1000)
+                                if cost_ms >= 80 and time.time() - self._last_slow_log >= 10.0:
+                                    self._last_slow_log = time.time()
+                                    log("[诊断] GATT 震动写入耗时 %dms，BLE 链路偏慢（可能导致输入延迟）" % cost_ms)
+                                if wl == 0 and wr == 0 and self._zero_confirm > 0:
+                                    self._zero_confirm -= 1
+                                    self._zero_next = time.time() + 0.15
                                 if os.environ.get("JZ_HAPTIC_DEBUG"):
-                                    log("[调试] 震动写 L=0x%02X R=0x%02X game=(%.0f,%.0f) audio=%.2f t=%.3f prev=(0x%02X,0x%02X) 耗时=%dms 启动延迟=%dms" % (
-                                        wl, wr, large, small, audio, time.time(), max(0, pl), max(0, pr),
+                                    log("[调试] 震动写 L=0x%02X R=0x%02X game=(%d,%d) audio=%.2f t=%.3f prev=(0x%02X,0x%02X) 耗时=%dms 启动延迟=%dms" % (
+                                        wl, wr, large, small, audio, time.time(), pl, pr,
                                         int((time.time() - t_w0) * 1000),
                                         int((t_w0 - self._game_ts) * 1000) if self._game_ts else -1))
                                 self._out = (wl, wr)
                                 self._out_since = time.time()
+                                if (not (wl or wr)) and (pl or pr) and self._zero_confirm == 0:
+                                    # 从非零停震：补发 2 帧确认零帧，防固件吞掉最后一包
+                                    self._zero_confirm = 2
+                                    self._zero_next = time.time() + 0.12
                                 if (wl or wr) and (not (pl or pr) or time.time() - self._last_audit >= 2.0):
                                     # 正式日志里留痕非零下发：便于判定“自行震动”是否来自桥接
                                     self._last_audit = self._out_since
-                                    log("[震动] 下发 L=0x%02X R=0x%02X game=(%.0f,%.0f) audio=%.2f"
+                                    log("[震动] 下发 L=0x%02X R=0x%02X game=(%d,%d) audio=%.2f"
                                         % (wl, wr, large, small, audio))
-                                if gr <= 0 or a > gr:
+                                if audio_only:
                                     self._last_audio_write = self._out_since
                             except Exception as e:
                                 # 零帧写失败必须保留“未确认”状态，让下个周期继续重试；
@@ -1305,7 +1016,7 @@ class RumbleLink(threading.Thread):
                                 if time.time() - self._last_zero_err > 5.0:
                                     self._last_zero_err = time.time()
                                     log("[震动] 写入失败（稍后重试）：%r" % (e,))
-                        # 有新目标或脉冲保底到点时立即唤醒，否则最多等 20ms
+                        # 有新目标时立即唤醒，否则最多等 20ms
                         try:
                             await asyncio.wait_for(wake.wait(), timeout=0.02)
                         except asyncio.TimeoutError:
@@ -1329,13 +1040,6 @@ class RumbleLink(threading.Thread):
                 finally:
                     self._ready = False
                     self._out = (-1, -1)   # 硬件状态未知：重连后必须补写零帧确认停震
-                    self._ep_on = False
-                    self._ep_start = 0.0
-                    self._peak = 0.0
-                    self._hold_l = 0
-                    self._hold_r = 0
-                    self._r_hold = 0
-                    self._r_until = 0.0
                     with self._lock:
                         self._game = (0, 0)
                         self._audio = 0.0
@@ -1351,7 +1055,8 @@ class RumbleLink(threading.Thread):
                         pass
                 if not self._stop.is_set():
                     self._log_state("down", "[震动] 私有 GATT 通道断开，等待重连…")
-                    await asyncio.sleep(1.5)
+                    await asyncio.sleep(fail_backoff)
+                    fail_backoff = min(fail_backoff + 1.5, 10.0)
 
         try:
             loop.run_until_complete(pump())
@@ -1383,6 +1088,10 @@ class JZBridge:
         self._pressed = set()
         self._col01_btns = set()          # Col01 Play 键（独立于 Col03 报告）
         self._last_report = None
+        self._ls = (0.0, 0.0)            # 左摇杆一阶低通状态（仅平滑，不改变线性斜率）
+        self._ls_ts = 0.0
+        self._rs = (0.0, 0.0)            # 右摇杆一阶低通状态
+        self._rs_ts = 0.0
         self._last_rumble = (0, 0)
         self._rumble_mode = "none"       # feature / output / none
         self._rumble_warned = False
@@ -1402,6 +1111,10 @@ class JZBridge:
         self._last_rumble = (0, 0)
         self._pressed = set()
         self._col01_btns = set()
+        self._ls = (0.0, 0.0)
+        self._ls_ts = 0.0
+        self._rs = (0.0, 0.0)
+        self._rs_ts = 0.0
         self._rumble_mode = "none"
         if not self.enable_vibration:
             return
@@ -1463,8 +1176,7 @@ class JZBridge:
             return
         link = self.rumble_link
         if link is not None:
-            # 私有 GATT 通道（7312）：两路信号都交给 RumbleLink，
-            # 由 haptic_drive() 做感知曲线 + 细节抬升 + 短脉冲保底后驱动单马达
+            # 私有 GATT 通道（7312）：large/small 交给 RumbleLink 一对一线性映射到左右马达
             try:
                 link.submit(big, small)
             except Exception:
@@ -1497,11 +1209,27 @@ class JZBridge:
         self._last_report = data
         btns, ax, (lt, rt) = parsed
 
-        lx, ly = _radial_stick(ax[0], ax[1])
-        rx, ry = _radial_stick(ax[2], ax[3])
-        ly, ry = -ly, -ry
-        self.pad.left_joystick_float(lx, ly)
-        self.pad.right_joystick_float(rx, ry)
+        lx, ly = _axis_stick(ax[0], ax[1], DEADZONE, STICK_GAMMA)
+        rx, ry = _axis_stick(ax[2], ax[3], RIGHT_STICK_DEADZONE, RIGHT_STICK_GAMMA)
+        if STICK_SMOOTH > 0.0 or RIGHT_STICK_SMOOTH > 0.0:
+            now = time.time()
+            (lx, ly), self._ls_ts = _smooth_pair((lx, ly), self._ls, self._ls_ts,
+                                                 STICK_SMOOTH, now)
+            self._ls = (lx, ly)
+            (rx, ry), self._rs_ts = _smooth_pair((rx, ry), self._rs, self._rs_ts,
+                                                 RIGHT_STICK_SMOOTH, now)
+            self._rs = (rx, ry)
+        # 物理报告 Y 轴「上为负」；vgamepad 两种虚拟手柄的 Y 轴符号相反：
+        #   XInput  sThumbLY = round(y*32767)，上为正 -> 需要取反
+        #   DS4     bThumbLY = 128 + round(y*127)，上为 0/负 -> 不能取反
+        # 统一做取反会让 PS4 模拟下前推变后退、左右/斜向全部错乱。
+        ly_up, ry_up = -ly, -ry
+        if self.virtual_ds4:
+            self.pad.left_joystick_float(lx, ly)
+            self.pad.right_joystick_float(rx, ry)
+        else:
+            self.pad.left_joystick_float(lx, ly_up)
+            self.pad.right_joystick_float(rx, ry_up)
         self.pad.left_trigger_float(_norm_trigger(lt))
         self.pad.right_trigger_float(_norm_trigger(rt))
 
@@ -1522,7 +1250,8 @@ class JZBridge:
                 elif name in NAME_TO_DS4:
                     self.pad.release_button(NAME_TO_DS4[name])
             if self.imu is not None:
-                accel, gyro = self.imu.update((lx, ly, rx, ry), new)
+                # SimulatedIMU 约定「上为正」，始终传 ly_up/ry_up
+                accel, gyro = self.imu.update((lx, ly_up, rx, ry_up), new)
                 self.pad.accelerometer(*accel)
                 self.pad.gyroscope(*gyro)
             self._pressed = set(other)
@@ -1546,6 +1275,10 @@ class JZBridge:
         """把虚拟手柄状态归零。"""
         self._pressed.clear()
         self._col01_btns.clear()
+        self._ls = (0.0, 0.0)
+        self._ls_ts = 0.0
+        self._rs = (0.0, 0.0)
+        self._rs_ts = 0.0
         try:
             self.pad.reset()
             self.pad.update()
@@ -1729,13 +1462,18 @@ def _pump(h, bridge, monitor, args):
     last_rx = time.time()
     got_data = False
     err_streak = 0
-    # 调试：统计 HID 报告到达间隔（判断 BLE 是否把输入"攒着发"）
+    # 统计 HID 报告到达间隔：判断 BLE 链路是否把输入"攒着发"/卡顿
     dbg = bool(os.environ.get("JZ_HAPTIC_DEBUG"))
     dbg_n = 0
     dbg_max = 0.0
     dbg_big = 0
     dbg_last = 0.0
     dbg_next = time.time() + 5.0
+    diag_n = 0
+    diag_max = 0.0
+    diag_big = 0
+    diag_last = 0.0
+    diag_next = time.time() + 30.0
     while not STOP.is_set():
         _consume_mode_request(bridge, bridge.tray)
         try:
@@ -1753,15 +1491,20 @@ def _pump(h, bridge, monitor, args):
             err_streak = 0
             got_data = True
             last_rx = time.time()
-            if dbg:
-                if dbg_last > 0.0:
-                    g = last_rx - dbg_last
+            if dbg_last > 0.0:
+                g = last_rx - dbg_last
+                diag_n += 1
+                if g > 0.05:
+                    diag_big += 1
+                if g > diag_max:
+                    diag_max = g
+                if dbg:
                     dbg_n += 1
                     if g > 0.05:
                         dbg_big += 1
                     if g > dbg_max:
                         dbg_max = g
-                dbg_last = last_rx
+            dbg_last = last_rx
             bridge.apply(data)
             if dbg and last_rx >= dbg_next:
                 if dbg_n:
@@ -1770,6 +1513,14 @@ def _pump(h, bridge, monitor, args):
                 dbg_max = 0.0
                 dbg_big = 0
                 dbg_next = last_rx + 5.0
+            if last_rx >= diag_next:
+                if diag_n and (diag_max > 0.05 or diag_big):
+                    log("[诊断] HID 30s: n=%d max=%.0fms >50ms=%d（BLE 输入间隔偏大）"
+                        % (diag_n, diag_max * 1000, diag_big))
+                diag_n = 0
+                diag_max = 0.0
+                diag_big = 0
+                diag_next = last_rx + 30.0
             continue
 
         # 无数据（超时返回）：链路已断开则转入休眠等待唤醒

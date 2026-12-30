@@ -45,11 +45,12 @@
     python jz_bridge.py --rumble-test   连上后震动 0.5 秒自检
     python jz_bridge.py --no-tray       不显示托盘图标（纯后台）
 
-音频触觉（jz_audio_haptic.py，仿 DualSenseX）：
-    除游戏通过 XInput 发来的两路震动外，还会回环采集系统正在播放的声音，
-    把低频（约 40~280Hz）与高频瞬态（敲击/枪栓）直接映射成马达驱动，与游戏
-    震动取较大值合并后输出。手柄马达是单 ERM 转子，高频细节无法还原成不同
-    频率，但能让脚步声、轻击、开火余韵等“细碎反馈”变成可感的短震与连续纹理。
+音频触觉（jz_audio_haptic.py，可选，默认关闭）：
+    通过 WASAPI 回环采集系统默认扬声器的全部播放混音，检测 45~110Hz 低频冲击
+    作为辅助握把的短脉冲补充。由于回环是设备级混音，无法区分游戏与开黑语音、
+    音乐、系统提示音等来源，因此默认关闭以免误触；游戏 XInput 震动始终独立工作。
+    如确需启用，请在 haptic.ini 设 [audio] enable=1，并配合虚拟音频设备把游戏
+    音频单独路由到专用回环设备。
 
 退出：
     右下角托盘的「京造手柄」图标 → 右键 → 退出（关闭手柄桥接）
@@ -175,7 +176,7 @@ HAPTIC_WRITE_DEADBAND = 3      # 连续变化的驱动差值小于该值不重�
 HAPTIC_WRITE_MIN_INTERVAL = 0.04  # 非边沿（非零→非零）重写最小间隔（秒），保护 BLE 链路
 HAPTIC_AUDIO_DEADBAND = 14     # 音频触觉单独变化时的死区（驱动字节差，过滤持续音上的抖动）
 HAPTIC_AUDIO_MIN_INTERVAL = 0.12  # 音频触觉单独变化的最小写入间隔（秒），给游戏震动与按键输入让出通道
-HAPTIC_AUDIO_ENABLE = 1        # 音频触觉层开关（haptic.ini 可调）
+HAPTIC_AUDIO_ENABLE = 0        # 音频触觉层开关（默认关闭，避免语音等非游戏音频误触；haptic.ini 可调）
 HAPTIC_AUDIO_GAIN = 1.0        # 音频触觉层增益（haptic.ini 可调）
 HAPTIC_RIGHT_ENABLE = 1        # 右握把辅助马达：1=跟随 large 低频重震动，0=关闭（只振左握把）
 HAPTIC_RIGHT_GAIN = 1.25       # 右握把辅助通道增益（右马达实测弱于左马达，默认 1.25 补偿）
@@ -236,7 +237,7 @@ def _load_haptic_ini():
         v = val("game", "decay_cut", 0.3, 0.9)
         if v is not None:
             HAPTIC_DECAY_CUT = v
-        v = val("audio", "enable", 0, 1, True)
+        v = val("audio", "enable", 0, 1, False)
         if v is not None:
             HAPTIC_AUDIO_ENABLE = v
         v = val("audio", "gain", 0.4, 2.5)
@@ -1392,9 +1393,10 @@ def run_bridge(args, tray=None):
         else:
             link = RumbleLink(log_fn=lambda msg: log(msg))
             link.start()
-    # 音频触觉层（仿 DualSenseX）：系统声音 → 马达，与游戏 XInput 震动取较大值合并。
-    # 仅 JZ-V3N 默认启用；其他手柄马达特性不同，默认关闭（档案可开）。
-    # 可用 --no-audio-haptic 或环境变量 JZ_AUDIO_HAPTIC=0 关闭。
+    # 音频触觉层：默认关闭。系统音频回环包含开黑语音、音乐、提示音等全部播放声音，
+    # 无法按进程区分来源，仅当 haptic.ini 设 [audio] enable=1 时启用（建议先做
+    # 游戏音频独立路由）。游戏 XInput 震动与此开关无关，始终正常转发。
+    # 也可用 --no-audio-haptic 或环境变量 JZ_AUDIO_HAPTIC=0 关闭。
     audio = None
     want_audio = (not universal) or bool(prof.audio_haptic)
     audio_on = (link is not None

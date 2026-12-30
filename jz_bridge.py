@@ -9,7 +9,20 @@
     本程序读取其 HID 输入报告，实时翻译成 Xbox 360 手柄信号，通过 ViGEmBus
     虚拟总线输出；并把游戏发给虚拟手柄的震动，转发回物理手柄的马达。
 
-输入/震动协议（实机测定）：
+硬件（2023 拆机帖 tieba.baidu.com/p/8361075123 + 实机复测）：
+    北通板 / TLSR8271F512ET48（泰凌微 BLE 5.1，START 云游戏定制）、普耀摇杆
+    （中心死区约 7%、无十字吸附）、两个线性扳机电位器、微动肩键与 ABXY、
+    两个可编程背键、4:2 非对称双 ERM 震动马达、450mAh 电池、260g（含可拆配重）。
+    输入侧：摇杆用 7% 径向平滑死区+重映射；线性扳机 0~255 模拟量透传，
+    支持 haptic.ini [input] 零点/满程/死区校准；Col01 的 Play 键映射为
+    Xbox Guide / DS4 PS；M1/M2 背键为硬件本地录制（固件不单独上报，
+    重放已录按键），Fn 为固件内部修饰键。参考 missxueo/jzv3n-xbox-driver。
+    震动侧：4:2 非对称 ERM 与声学实测一致（左 4 偏心块强而快、右 2 偏心块弱而沉），
+    默认 console 预设对标 Xbox 360 / PS4 默认形态（XInput 值近似线性占空比、
+    无低强度 dB 放大、中弱事件最小静默间隔、右马达只参与明确重震）；
+    第八版原曲线完整保留为 classic 预设（haptic.ini profile=classic）。
+
+协议（逆向自 JZ-V3N / 小米手柄）：
     输入报告 ID 3（11 字节，BLE 实测格式）：
         [0]=0x03 报告 ID
         [1]=保留
@@ -22,11 +35,14 @@
         该手柄 BLE 模式下 HID 报告里没有任何可写的输出/特征报告（HOGP 无输出
         报告特征），震动走厂商私有 GATT 服务 0x7310 的写特征 0x7312，6 字节帧：
             [0x02, 0x08, 左/大马达 0~255, 右马达 0~255, 0x00, 0x00]
+        协议逆向自「天翼云游戏 TV 版」APK（CloudUsbManager.blueVibrator）。
         实测要点：固件不会自动停震，必须显式写 00 00；起震/停震有约 0.2 秒延迟。
         双马达：字节 2 = 左握把马达，字节 3 = 右握把马达，两路都能独立驱动
-        双马达实测：左握把强而快（0x70→0xFF 基频约 106→239Hz），右握把较弱、转速较低
-        （约 111→133Hz）。本程序将左握把作为主通道，右握把作为辅助通道跟随 large
-        （低频重震动）与音频触觉次低频冲击，在撞击/轰鸣时补充低频厚度。
+        （2026-12-30 握持复测确认：仅写左通道→左手震，仅写右通道→右手震，右手力度偏弱、
+        转速偏低：声学实测左马达 0x70→0xFF 基频约 106→239Hz，右马达约 111→133Hz，
+        即右马达是较“沉”的重转子；旧版只写左通道故右马达从未被驱动）。
+        本程序把左握把当主通道（保持用户认可的第一版合并映射），右握把作为辅助通道
+        只跟随 large（低频重震动），在撞击/轰鸣时补一层低频厚度。
         另保留旧协议 [0x20, 小, 大] 的 HID 特征/输出报告路径作兜底（其他固件用）。
 
 连接管理（重点）：
@@ -57,7 +73,7 @@
     或双击 jz-controller\停止桥接.lnk
 
 通用化（device_profiles.py + devices.ini）：
-    京造 JZ-V3N（20BC:505E）仍走上面专用解析与震动路径；
+    京造 JZ-V3N（20BC:505E）仍走上面完全未改动的第八版专用路径；
     其他标准 HID 游戏手柄由设备档案驱动，HID 描述符自动解析按键/摇杆，
     震动可按档案走 HID 输出/特征报告或私有 GATT 写特征。
     python jz_bridge.py --list-devices   列出本机手柄与匹配档案
@@ -67,6 +83,7 @@
 """
 
 import argparse
+from collections import deque
 import math
 import os
 import sys
@@ -90,17 +107,29 @@ try:
 except ImportError:
     dp = None
 
+try:
+    import jz_imu
+except ImportError:
+    jz_imu = None
+
 
 # ---------------------------------------------------------------------------
 # 常量
 # ---------------------------------------------------------------------------
 VID = 0x20BC
 PID = 0x505E
-# 当前生效的设备档案；默认京造 JZ-V3N 专用路径
+# 当前生效的设备档案；默认京造 JZ-V3N（第八版专用路径，行为完全不变）
 ACTIVE_PROFILE = dp.BUILTIN_PROFILES["jz_v3n"] if dp else None
 ACTIVE_LAYOUT = None
 
-DEADZONE = 0.10        # 摇杆死区（归一化 0~1）
+# 输入（依据 2023 拆机帖 + 实机）：普耀摇杆中心死区约 7%、无十字吸附；
+# 两个帝国线性扳机电位器顺滑精准；微动肩键/ABXY；两颗可编程背键；
+# 主控泰凌微 TLSR8271F512ET48（北通 2S 贴牌、START 云游戏定制）。
+# 软件死区匹配硬件 7%，并用径向平滑重映射代替硬截断，避免过阈值跳变与方形死区。
+DEADZONE = 0.07         # 摇杆径向死区（归一化 0~1，haptic.ini [input].stick_deadzone 可调）
+TRIGGER_MIN = 0         # 线性扳机零点校准（0~255，默认 0 保持原样）
+TRIGGER_MAX = 255       # 线性扳机满程校准（0~255，默认 255 保持原样）
+TRIGGER_DEADZONE = 0    # 线性扳机死区（0~20 /255，默认 0 保持电位器线性细腻）
 READ_TIMEOUT_MS = 50   # 读取等待超时（有数据立即返回，无数据每 50ms 醒一次）
 STALE_SILENCE = 60.0   # 活跃使用后静默超过该秒数且链路仍在：刷新手柄句柄
                        # （原 20s 太容易被“看剧情/挂机”误触发：每次刷新会重开句柄并复位
@@ -112,18 +141,18 @@ RUMBLE_STALE_STOP = 15.0  # 私有通道安全阀：超过该秒数没收到新�
 #   所以安全阀不能设太短（否则长震动会被误停）；设 15 秒兼顾防卡死与不误伤。
 
 # ---- 触觉整形（把 Xbox 双马达信号映射到本机单 ERM 马达）----
-# 马达实测特性（声学测量，相对环境基线）：
+# 实测（2026-12-30，麦克风 600–3200Hz 频段 + 低频基频分析，相对环境基线）：
 #   1. 驱动字节 < 0x70 马达完全不转；0x70 起转，响度近似 dB 线性直到 0xFF 饱和
 #      （0x70→0dB，0x80→7dB，0x90→11dB，0xA0→14.5dB，0xFF→17.5dB，相对 0x70）。
 #      0xC0 已有 16.4dB，0xFF 只再多 1.1dB，但转速/频率高得多（振动基频随驱动升高）。
 #   2. 固件/马达起转需要连续驱动 ≥ 约 0.2 秒；短于 0.17 秒的脉冲基本被忽略
 #      （游戏常见的 20–60ms 细碎“嗒”声会整个丢失）。实测 ≥0.24 秒才稳定起转，
-#      默认取 0.24 秒以保证稳定起转。
+#      取 0.24 秒（用户反馈 0.32 秒脉冲偏长，且实测 0.24 秒已能稳定起转）。
 #   3. 从满速降到 0x70 不会维持低速（会直接停），所以无法靠“迟滞”拿到更低转速。
 #   4. ERM 的振幅与频率被同一驱动电压绑死：没法像 PS5 双音圈/双转子那样让两路
 #      同时独立输出；也没有反向驱动/制动手段（协议只有 L/R 两个 0~255 字节）。
 #
-# 设计参考（公开协议与通用触觉做法）：
+# 参照同类 ERM 手柄/软件的做法（2026-12-30 网络调研）：
 #   * Xbox / XInput：左=低频重马达（撞击、轰鸣），右=高频轻马达（路面、雨点、细碎）；
 #     8BitDo、GameSir、北通等双马达手柄都是按“握把左重右轻 + 扳机轻马达”分工，
 #     软件里给每颗马达单独的强度档位（北通智控还有“动态曲线”整体抬高低强度震感）。
@@ -136,29 +165,35 @@ RUMBLE_STALE_STOP = 15.0  # 私有通道安全阀：超过该秒数没收到新�
 #   * PS5 DualSense（总标准）：左右握把各一颗音圈马达，按立体声 PCM 波形驱动，瞬态可做到
 #     10ms 级、频率与幅度独立、左右独立定位；拉弓这类交互是“短促尖峰 + 迅速衰减”，不是长嗡。
 #     本机双 ERM 无法做波形级还原，能对标的三点：瞬态收尾要快（不拖尾）、左右分工清楚、
-#     动态与延迟尽量贴近。
+#     动态与延迟尽量贴近。（2026-12-30 检索确认：DualSense = 双音圈马达 + 自适应扳机）
 # 对策：
-#   - PS5 风格瞬态整形（HAPTIC_SHAPING）：同一事件内跟踪峰值强度，输入从峰值衰减到
-#     HAPTIC_DECAY_CUT（55%）以下即视为事件结束、立刻停震；持续稳定的纹理
-#     （雨点/持续轰鸣）峰值不减不会被打断。最短脉冲自事件开始计时，
-#     不足 0.24s 的短促脉冲补足到 0.24s。
-#   - 双马达分工（实测左 106~239Hz 强而快；右 113~133Hz 弱而沉）：
+#   - PS5 风格瞬态整形（第七轮，HAPTIC_SHAPING）：同一事件内跟踪峰值强度，输入从峰值衰减到
+#     HAPTIC_DECAY_CUT（55%）以下即视为事件结束、立刻停震。原本拉弓的 0.48s 衰减拖尾（34→6/255）
+#     加上零值后 0.24s 保底共约 0.72s 的长震 → 现约 0.24~0.26s 即收尾；持续稳定的纹理
+#     （雨点/持续轰鸣）峰值不减不会被打断。最短脉冲自事件开始计时（不再每帧刷新），
+#     不足 0.24s 的短促“嗒”声才补足到 0.24s。
+#   - 双马达分工（第六~七轮，实测左 106~239Hz 强而快；右 113~133Hz 弱而沉）：
 #     左握把（主/快）= 游戏全部信号（大+小合并曲线）；右握把（辅/沉）= large 低频重震动
 #     （right_gain=1.25 补偿右马达出力弱）+ 音频触觉次低频冲击（45~110Hz 正合右马达转速，
 #     也把左握把留给游戏细节）。两通道共享同一事件窗口/脉冲保底；haptic.ini `right=0` 可关。
+#   - 音频触觉层（jz_audio_haptic.py）默认下发到右握把（原先是与游戏取 max 挤在左握把）。
 #   - 写入限流：起震/停震边沿立刻写；非边沿（非零→非零）变化至少间隔
 #     HAPTIC_WRITE_MIN_INTERVAL 秒（SDL 思路，保护 BLE 链路）。
-#   - 映射曲线：x_s = s·(1 + 0.25·(1-s))，x = max(large, x_s)，x < 0.02 不震；否则
-#     db = 17.5 + 20·log10(x) 反查驱动表 → 0x70~0xFF。弱震动以低速小幅度输出，
-#     保留 30~70/255 一类的持续张力震动。
+#   - 映射曲线（2026-12-30 定稿：回到第一版，用户反馈“最舒服、有拉弓震动”）：
+#     x_s = s·(1 + 0.25·(1-s))，x = max(large, x_s)，x < 0.02 不震；否则
+#     db = 17.5 + 20·log10(x) 反查驱动表 → 0x70~0xFF。弱震动也以低速小幅度输出，
+#     不再把 0.25 以下整段砍掉（那会滤掉拉弓这类 30~70/255 的持续张力震动）。
 #     大/小马达共用同一曲线；small_tone=1 可把 小马达强制抬到 ≥0x88（默认关）。
 #   - 短脉冲保底：任何一次非零驱动至少保持 HAPTIC_MIN_PULSE 秒，把短促“嗒”声
 #     变成能被固件执行、能被手感受到的短震；快速连发会自然融合成连续震动。
-
+#   - 写入限流：起震/停震边沿立刻写；非边沿（非零→非零）变化至少间隔
+#     HAPTIC_WRITE_MIN_INTERVAL 秒再写（SDL 思路，保护 BLE 链路）。
 #   - 音频触觉层（jz_audio_haptic.py）：只对 45~110Hz 的冲击突增给脉冲（爆炸/重击），
 #     补上 XInput 给不了的大场面低频力度；不再做持续包络与高频点震。
 #   - 用户可调：同目录 haptic.ini，可调增益、门槛、最短脉冲、小马达分频开关、
 #     音频触觉开关与增益。
+#   - 2026-12-30 实测备注：按键延迟与“插着充电线”有关（拔线即恢复）；震动写入本身
+#     在空闲时 25~95ms 完成，桥接内部 HID→虚拟手柄 <1ms。
 HAPTIC_DRIVE_MIN = 0x70        # 实测最低可持续转动驱动值
 HAPTIC_DRIVE_MAX = 0xFF
 HAPTIC_MIN_PULSE = 0.24        # 单次非零驱动最短保持时间（秒，自事件开始计时；不再每帧刷新）
@@ -166,11 +201,14 @@ HAPTIC_SHAPING = 1             # 1=PS5 风格瞬态整形（事件强度跌到�
                                # 0=按游戏原始时长（旧行为：输入归零后再拖 min_pulse）
 HAPTIC_DECAY_CUT = 0.55        # 衰减截止比例（0.3~0.9）：事件强度跌到峰值的 55% 以下即结束
 HAPTIC_REARM = 0.90            # 衰减尾中再次触发需达到上一峰值的比例（防抖）
-HAPTIC_FLOOR = 0.02            # 游戏层噪声门：约 5/255 以下视为 0。
-                               # 若需滤除低强度背景震动，可在 haptic.ini 调大 floor。
+HAPTIC_FLOOR = 0.02            # 游戏层噪声门（第一版值）：约 5/255 以下视为 0。
+                               # 第一版（仿 PS5 宽动态）实测手感最舒服且拉弓等中弱震动正常；
+                               # 第三轮曾抬到 0.25 扫掉 AC8 飞行常态小震动，但也把拉弓（常态
+                               # 30~72/255 的持续弓弦张力）大部分滤掉了 → 现恢复第一版。
+                               # 若觉得低强度背景震动偏多，可在 haptic.ini 调大 floor。
 HAPTIC_DB_MAX = 17.5           # 0xFF 相对 0x70 的实测 dB 增量
-HAPTIC_SMALL_BOOST = 0.25      # 小马达细节权重：x_s = s·(1+0.25·(1-s))
-HAPTIC_SMALL_TONE = 0          # 1=小马达走高速段(≥0x88)；0=与大马达同曲线（默认）
+HAPTIC_SMALL_BOOST = 0.25      # 小马达细节权重（第一版 HAPTIC_DETAIL_BOOST）：x_s = s·(1+0.25·(1-s))
+HAPTIC_SMALL_TONE = 0          # 1=小马达走高速段(≥0x88)；0=与大马达同曲线（第一版行为，默认）
 HAPTIC_GAIN = 1.0              # 全局强度增益（<1 柔和，>1 更强；haptic.ini 可调）
 HAPTIC_WRITE_DEADBAND = 3      # 连续变化的驱动差值小于该值不重发（限制 GATT 写入频率）
 HAPTIC_WRITE_MIN_INTERVAL = 0.04  # 非边沿（非零→非零）重写最小间隔（秒），保护 BLE 链路
@@ -180,8 +218,25 @@ HAPTIC_AUDIO_ENABLE = 0        # 音频触觉层开关（默认关闭，避免�
 HAPTIC_AUDIO_GAIN = 1.0        # 音频触觉层增益（haptic.ini 可调）
 HAPTIC_RIGHT_ENABLE = 1        # 右握把辅助马达：1=跟随 large 低频重震动，0=关闭（只振左握把）
 HAPTIC_RIGHT_GAIN = 1.25       # 右握把辅助通道增益（右马达实测弱于左马达，默认 1.25 补偿）
+# --- 主机默认震动形态（参考 Xbox 360 XInput / PS4 DS4 线性震动）---
+# XInput 0~65535 直接对应马达占空比：低强度轻柔、无 dB 低端放大、无脉冲拉伸；
+# GTA5 驾驶时反复下发 19~126/255 的引擎/路面纹理，旧 dB 曲线把 5/255 就顶到
+# 0x70 起转、110/255 顶到 0x8B（右 0x95），且 0.24s 保底让脉冲连成频繁震动。
+# console 预设保留 0x70 作为物理最轻一档，用幂律曲线压低中低强度，并给中弱事件
+# 加最小静默间隔与密集抑制；强撞击（≥0.60）完全跳过限制。
+HAPTIC_PROFILE = "console"     # console（主机默认形态）| classic（第八版原 dB 曲线）
+CONSOLE_GAMMA = 2.6            # 强度曲线指数：低/中强度贴近 0x70，强事件才上 0xC0+
+CONSOLE_STRONG = 0.60          # 强事件门槛（约 153/255）：绕过冷却/密集抑制
+CONSOLE_COOLDOWN = 0.70        # 中弱事件结束后的最小静默间隔（秒）
+CONSOLE_CHATTER_WINDOW = 2.5   # 密集事件判定窗口（秒）
+CONSOLE_CHATTER_COUNT = 3      # 窗口内事件数达此值进入密集抑制
+CONSOLE_CHATTER_GAIN = 0.45    # 密集事件强度衰减（仅 <CONSOLE_STRONG）
+CONSOLE_RIGHT_FLOOR = 0.50     # 右握把只在 large 达此强度以上参与（约 128/255）
 AUDIO_STALE = 0.8              # 音频触觉层超过该秒数没更新则视为 0
-IDLE_ZERO_INTERVAL = 1.0       # 空闲时周期补写零帧的间隔（秒），防固件丢包/状态残留
+IDLE_ZERO_INTERVAL = 0.0       # 空闲周期补写零帧：禁用。
+#   实测每秒重复写零帧会在 JZ-V3N 上引发周期性自行震动与 BLE 链路抖动；
+#   停震保障改由「连接清零重试 + 写失败保留未确认状态持续重试 + 退出零帧」承担，
+#   不再在空闲时对固件做无谓的周期写入。
 RESIDUAL_RUMBLE_LIMIT = 20.0   # 目标值连续不变超过该秒数视为驱动残留，强制停震
 DISABLE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "disable.flag")
                                # 紧急熔断文件：存在时桥接拒绝启动，防止异常自启导致持续震动
@@ -199,6 +254,10 @@ def _load_haptic_ini():
     global HAPTIC_GAIN, HAPTIC_FLOOR, HAPTIC_MIN_PULSE, HAPTIC_SMALL_TONE
     global HAPTIC_AUDIO_ENABLE, HAPTIC_AUDIO_GAIN, HAPTIC_RIGHT_ENABLE, HAPTIC_RIGHT_GAIN
     global HAPTIC_SHAPING, HAPTIC_DECAY_CUT
+    global HAPTIC_PROFILE, CONSOLE_GAMMA, CONSOLE_STRONG, CONSOLE_COOLDOWN
+    global CONSOLE_CHATTER_WINDOW, CONSOLE_CHATTER_COUNT, CONSOLE_CHATTER_GAIN
+    global CONSOLE_RIGHT_FLOOR
+    global DEADZONE, TRIGGER_MIN, TRIGGER_MAX, TRIGGER_DEADZONE
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "haptic.ini")
     applied = {}
     try:
@@ -241,12 +300,43 @@ def _load_haptic_ini():
         v = val("game", "decay_cut", 0.3, 0.9)
         if v is not None:
             HAPTIC_DECAY_CUT = v
+        try:
+            p = cp.get("game", "profile").strip().lower()
+            if p in ("console", "classic"):
+                HAPTIC_PROFILE = p
+                applied["game.profile"] = p
+        except Exception:
+            pass
+        v = val("game", "console_gamma", 1.2, 4.0)
+        if v is not None:
+            CONSOLE_GAMMA = v
+        v = val("game", "console_cooldown", 0.0, 2.0)
+        if v is not None:
+            CONSOLE_COOLDOWN = v
+        v = val("game", "console_chatter_gain", 0.0, 1.0)
+        if v is not None:
+            CONSOLE_CHATTER_GAIN = v
+        v = val("game", "console_right_floor", 0.05, 0.9)
+        if v is not None:
+            CONSOLE_RIGHT_FLOOR = v
         v = val("audio", "enable", 0, 1, False)
         if v is not None:
             HAPTIC_AUDIO_ENABLE = v
         v = val("audio", "gain", 0.4, 2.5)
         if v is not None:
             HAPTIC_AUDIO_GAIN = v
+        v = val("input", "stick_deadzone", 0.0, 0.25)
+        if v is not None:
+            DEADZONE = v
+        v = val("input", "trigger_min", 0, 255, True)
+        if v is not None:
+            TRIGGER_MIN = v
+        v = val("input", "trigger_max", 0, 255, True)
+        if v is not None:
+            TRIGGER_MAX = v
+        v = val("input", "trigger_deadzone", 0, 20, True)
+        if v is not None:
+            TRIGGER_DEADZONE = v
     except Exception:
         pass
     return applied
@@ -273,13 +363,27 @@ def _haptic_t(x):
     return math.log(x / HAPTIC_FLOOR) / math.log(1.0 / HAPTIC_FLOOR)
 
 
+def _console_drive(x):
+    """主机默认形态：XInput 强度 → 驱动字节（0 或 0x70~0xFF）。
+
+    Xbox 360 / PS4 的 XInput 震动是无低端放大的线性占空比；本机 ERM 驱动字节
+    <0x70 不转，故以 0x70 为最轻一档、用幂律 x^CONSOLE_GAMMA 分配剩余动态：
+      (19,39)→0x70、(34,34)→0x70、(110,0)→0x7B、(0,79)→0x77、
+      (254,119)→0xFD。中弱驾驶纹理贴近最轻档，强撞击才拉满，动态明显拉开。
+    """
+    if x < HAPTIC_FLOOR:
+        return 0
+    t = ((min(1.0, x) - HAPTIC_FLOOR) / (1.0 - HAPTIC_FLOOR)) ** CONSOLE_GAMMA
+    return int(round(HAPTIC_DRIVE_MIN + (HAPTIC_DRIVE_MAX - HAPTIC_DRIVE_MIN) * t))
+
+
 def haptic_drive(large, small):
     """Xbox 大/小马达强度（0~255）→ 本机马达驱动字节（0 或 0x70~0xFF）。
 
-    宽动态映射：
+    恢复第一版（仿 PS5 宽动态、用户反馈“最舒服且有拉弓震动”）的映射：
       x_s = s·(1 + 0.25·(1-s))；x = max(l, x_s)；x < HAPTIC_FLOOR 不震；
       否则 db = 17.5 + 20·log10(x)，再反查实测驱动表（0x70~0xFF）。
-    即弱信号也会给 0x70 附近的小震动，
+    即弱信号也会给 0x70 附近的小震动（不再把 0.25 以下整段砍掉），
     大/小马达共用同一曲线；可选 small_tone=1 把小马达抬到 0x88 以上（默认关）。
     """
     l = max(0, min(255, int(large))) / 255.0
@@ -290,6 +394,8 @@ def haptic_drive(large, small):
     xs = s * (1.0 + HAPTIC_SMALL_BOOST * (1.0 - s)) if s > 0 else 0.0
     if xs > 1.0:
         xs = 1.0
+    if HAPTIC_PROFILE == "console":
+        return _console_drive(l if l >= xs else xs)
     d = 0
     if l >= HAPTIC_FLOOR:
         d = _drive_for_db(HAPTIC_DB_MAX + 20.0 * math.log10(l))
@@ -327,6 +433,11 @@ def haptic_right(large):
     if not HAPTIC_RIGHT_ENABLE:
         return 0
     l = max(0, min(255, int(large))) / 255.0
+    if HAPTIC_PROFILE == "console":
+        # 主机默认形态：右马达不放大、只在明确重震时参与，避免驾驶时双手同震
+        if l < CONSOLE_RIGHT_FLOOR:
+            return 0
+        return _console_drive(l)
     if HAPTIC_RIGHT_GAIN != 1.0:
         l = min(1.0, l * HAPTIC_RIGHT_GAIN)
     if l < HAPTIC_FLOOR:
@@ -353,6 +464,34 @@ NAME_TO_XUSB = {
     "LEFT": XUSB.XUSB_GAMEPAD_DPAD_LEFT,
     "RIGHT": XUSB.XUSB_GAMEPAD_DPAD_RIGHT,
     "GUIDE": XUSB.XUSB_GAMEPAD_GUIDE,
+}
+
+# 虚拟 DS4 模式（可选 --ds4 / --imu）：承载 IMU 输入给支持 DS4 体感的 PC 游戏。
+# 震动回调签名与 X360 完全一致，第八版震动曲线不受影响。
+DS4 = vg.DS4_BUTTONS
+DPAD = vg.DS4_DPAD_DIRECTIONS
+NAME_TO_DS4 = {
+    "A": DS4.DS4_BUTTON_CROSS,
+    "B": DS4.DS4_BUTTON_CIRCLE,
+    "X": DS4.DS4_BUTTON_SQUARE,
+    "Y": DS4.DS4_BUTTON_TRIANGLE,
+    "LB": DS4.DS4_BUTTON_SHOULDER_LEFT,
+    "RB": DS4.DS4_BUTTON_SHOULDER_RIGHT,
+    "BACK": DS4.DS4_BUTTON_SHARE,
+    "START": DS4.DS4_BUTTON_OPTIONS,
+    "L3": DS4.DS4_BUTTON_THUMB_LEFT,
+    "R3": DS4.DS4_BUTTON_THUMB_RIGHT,
+}
+DS4_DPAD = {
+    frozenset(): DPAD.DS4_BUTTON_DPAD_NONE,
+    frozenset(("UP",)): DPAD.DS4_BUTTON_DPAD_NORTH,
+    frozenset(("DOWN",)): DPAD.DS4_BUTTON_DPAD_SOUTH,
+    frozenset(("LEFT",)): DPAD.DS4_BUTTON_DPAD_WEST,
+    frozenset(("RIGHT",)): DPAD.DS4_BUTTON_DPAD_EAST,
+    frozenset(("UP", "RIGHT")): DPAD.DS4_BUTTON_DPAD_NORTHEAST,
+    frozenset(("UP", "LEFT")): DPAD.DS4_BUTTON_DPAD_NORTHWEST,
+    frozenset(("DOWN", "RIGHT")): DPAD.DS4_BUTTON_DPAD_SOUTHEAST,
+    frozenset(("DOWN", "LEFT")): DPAD.DS4_BUTTON_DPAD_SOUTHWEST,
 }
 
 
@@ -431,12 +570,41 @@ def parse_report(data):
     return btns, ax, (lt, rt)
 
 
-def _norm(b):
-    """int8 摇杆值 -> [-1,1] 浮点，带死区"""
-    v = _s8(b) / 127.0
-    if abs(v) < DEADZONE:
+def _radial_stick(b0, b1):
+    """一对 int8 摇杆轴 -> 径向平滑死区 + 重映射后的 (x, y)。
+
+    拆机/实测硬件中心死区约 7%、无十字吸附。按向量模长 r 判定死区，
+    超出后按 (r-dz)/(1-dz) 等比重映射：方向不失真（无十字吸附），
+    也不会像逐轴硬截断那样在阈值处突然跳到 0.10。
+    """
+    x = _s8(b0) / 127.0
+    y = _s8(b1) / 127.0
+    dz = DEADZONE
+    r = math.hypot(x, y)
+    if r <= dz or r <= 0.0:
+        return 0.0, 0.0
+    if r > 1.0:                 # 对角满推收回到单位圆，避免斜向超出量程
+        x /= r
+        y /= r
+        r = 1.0
+    scale = (r - dz) / ((1.0 - dz) * r)
+    x *= scale
+    y *= scale
+    return max(-1.0, min(1.0, x)), max(-1.0, min(1.0, y))
+
+
+def _norm_trigger(v):
+    """线性扳机原始字节 0~255 -> 校准后的 0~1 浮点（默认完全线性透传）。"""
+    t = max(0, min(255, int(v)))
+    span = TRIGGER_MAX - TRIGGER_MIN
+    if span <= 0:
         return 0.0
-    return max(-1.0, min(1.0, v))
+    t = (t - TRIGGER_MIN) * 255.0 / span
+    if t <= TRIGGER_DEADZONE or t <= 0.0:
+        return 0.0
+    if TRIGGER_DEADZONE > 0:
+        t = (t - TRIGGER_DEADZONE) * 255.0 / (255.0 - TRIGGER_DEADZONE)
+    return max(0.0, min(1.0, t / 255.0))
 
 
 # ---------------------------------------------------------------------------
@@ -567,6 +735,56 @@ def _open(dev):
     h = hid.device()
     h.open_path(dev["path"])
     return h
+
+
+def find_col01_device():
+    """JZ-V3N 的 Col01 系统控制集合（Report ID 0x01, 2B）：b[1]&0x01 = Play 键。"""
+    try:
+        for d in hid.enumerate(VID, PID):
+            if d.get("usage_page") == 0x0001 and d.get("usage") == 0x0020:
+                return d
+    except Exception:
+        pass
+    return None
+
+
+class Col01Monitor(threading.Thread):
+    """后台读取 Col01 的 Play 键，映射到 Xbox Guide / DS4 PS。
+
+    Col01 与 Col03 是两个独立 HID 集合，hidapi 单次只能阻塞读一个句柄；
+    用 100ms 超时的独立线程读取，不影响 Col03 的 <1ms 输入转发延迟。
+    """
+
+    def __init__(self, bridge):
+        super().__init__(daemon=True)
+        self.bridge = bridge
+        self._stop = threading.Event()
+
+    def stop(self):
+        self._stop.set()
+
+    def run(self):
+        while not self._stop.is_set():
+            dev = find_col01_device()
+            if dev is None:
+                self._stop.wait(0.5)
+                continue
+            h = None
+            try:
+                h = _open(dev)
+                while not self._stop.is_set():
+                    data = h.read(16, timeout_ms=100)
+                    if data:
+                        self.bridge.set_col01_report(data)
+            except Exception:
+                pass
+            finally:
+                if h is not None:
+                    try:
+                        h.close()
+                    except Exception:
+                        pass
+            self._stop.wait(0.3)
 
 
 # ---------------------------------------------------------------------------
@@ -707,10 +925,16 @@ class RumbleLink(threading.Thread):
         self._hold_r = 0
         self._r_hold = 0             # 右握把自身的短时保持（避免 large 短暂过零导致右马达闪烁写入）
         self._r_until = 0.0
+        self._event_times = deque()  # 近期事件起点（console 密集事件抑制）
+        self._cooldown_until = 0.0   # 中弱事件结束后的静默截止时刻
+        self._event_strong = False   # 当前/上一个事件是否为强事件
         self._out = (0, 0)           # 当前下发的 (左,右) 驱动字节；(-1,-1) 表示重连后必须重发
         self._out_since = 0.0        # 当前驱动开始/最近一次变化的时间
         self._last_audio_write = 0.0 # 上一次音频触觉驱动写入的时间（限流用）
         self._last_zero_err = 0.0    # 上一次零帧写入失败日志时间（限流）
+        self._last_audit = 0.0       # 上一次非零震动写入审计日志时间（限流）
+        self._last_err_log = 0.0     # 上一次 GATT 异常日志时间（限流）
+        self._last_err_key = ""
         self._ready = False
         self._state = "init"
         self._loop = None            # 后台事件循环（submit 用来即时唤醒）
@@ -892,6 +1116,9 @@ class RumbleLink(threading.Thread):
                     self._hold_r = 0
                     self._r_hold = 0
                     self._r_until = 0.0
+                    self._event_times.clear()
+                    self._cooldown_until = 0.0
+                    self._event_strong = False
                     self._ready = True
                     next_stop_check = time.time()
                     self._log_state("ready", "[震动] 私有 GATT 通道就绪（7310/7312），震动可用。")
@@ -944,6 +1171,23 @@ class RumbleLink(threading.Thread):
                         # PS5 风格瞬态整形：跟踪事件峰值，强度衰减到峰值*DECAY_CUT 即收尾，
                         # 不再把拉弓这类衰减尾震满整段 + 保底拖尾；稳定纹理（雨点等）不受影响。
                         raw = haptic_strength(large, small)
+                        strong = raw >= CONSOLE_STRONG
+                        if HAPTIC_PROFILE == "console":
+                            # 主机默认形态的节奏控制：Xbox 360 / PS4 对引擎/路面这类
+                            # 反复出现的中弱纹理不会逐个拉成强脉冲；这里给中弱事件加
+                            # 最小静默间隔，并在密集事件窗口内进一步压低强度；
+                            # 强撞击（>=CONSOLE_STRONG）完全绕过，保持即时反馈。
+                            while (self._event_times
+                                   and now - self._event_times[0] > CONSOLE_CHATTER_WINDOW):
+                                self._event_times.popleft()
+                            if len(self._event_times) >= CONSOLE_CHATTER_COUNT and not strong:
+                                large = int(large * CONSOLE_CHATTER_GAIN)
+                                small = int(small * CONSOLE_CHATTER_GAIN)
+                                raw = haptic_strength(large, small)
+                            if (not self._ep_on and raw > 0 and not strong
+                                    and now < self._cooldown_until):
+                                raw = 0.0
+                        was_on = self._ep_on
                         active = False
                         if not HAPTIC_SHAPING:
                             if raw > 0.0:
@@ -973,6 +1217,14 @@ class RumbleLink(threading.Thread):
                             if raw > self._peak:
                                 self._peak = raw
                             active = True
+                        if self._ep_on and not was_on:
+                            self._event_times.append(now)
+                            self._event_strong = strong
+                        elif not self._ep_on and was_on:
+                            if HAPTIC_PROFILE == "console" and not self._event_strong:
+                                self._cooldown_until = now + CONSOLE_COOLDOWN
+                            self._r_hold = 0
+                            self._r_until = 0.0
                         if active:
                             gl = haptic_drive(large, small)
                             gr = haptic_right(large)
@@ -1007,7 +1259,8 @@ class RumbleLink(threading.Thread):
                         if self._out[0] < 0 and wl == 0 and wr == 0:
                             # 尚未确认硬件已停震：必须补写零帧，不能因目标 (0,0) 与占位值相同而跳过
                             need = True
-                        elif wl == 0 and wr == 0 and now - self._out_since >= IDLE_ZERO_INTERVAL:
+                        elif (IDLE_ZERO_INTERVAL > 0 and wl == 0 and wr == 0
+                              and now - self._out_since >= IDLE_ZERO_INTERVAL):
                             # 空闲周期零帧保底：即使之前写过 0，也定期补写，防固件丢包/状态残留
                             need = True
                         edge = ((pl == 0) != (wl == 0)) or ((pr == 0) != (wr == 0))
@@ -1037,6 +1290,11 @@ class RumbleLink(threading.Thread):
                                         int((t_w0 - self._game_ts) * 1000) if self._game_ts else -1))
                                 self._out = (wl, wr)
                                 self._out_since = time.time()
+                                if (wl or wr) and (not (pl or pr) or time.time() - self._last_audit >= 2.0):
+                                    # 正式日志里留痕非零下发：便于判定“自行震动”是否来自桥接
+                                    self._last_audit = self._out_since
+                                    log("[震动] 下发 L=0x%02X R=0x%02X game=(%.0f,%.0f) audio=%.2f"
+                                        % (wl, wr, large, small, audio))
                                 if gr <= 0 or a > gr:
                                     self._last_audio_write = self._out_since
                             except Exception as e:
@@ -1061,11 +1319,16 @@ class RumbleLink(threading.Thread):
                         except Exception:
                             pass
                 except Exception as e:
-                    # 异常始终记日志：重连失败原因必须能从正式日志里看到
-                    log("[震动] RumbleLink 异常: %r" % (e,))
+                    # 异常必须在正式日志里可见；同一原因 30 秒内限流，避免手柄断电时刷屏
+                    key = repr(e)
+                    now = time.time()
+                    if key != self._last_err_key or now - self._last_err_log >= 30.0:
+                        self._last_err_key = key
+                        self._last_err_log = now
+                        log("[震动] RumbleLink 异常: %s" % key)
                 finally:
                     self._ready = False
-                    self._out = (0, 0)
+                    self._out = (-1, -1)   # 硬件状态未知：重连后必须补写零帧确认停震
                     self._ep_on = False
                     self._ep_start = 0.0
                     self._peak = 0.0
@@ -1108,16 +1371,23 @@ class RumbleLink(threading.Thread):
 # 桥接主体
 # ---------------------------------------------------------------------------
 class JZBridge:
-    def __init__(self, enable_vibration=True, verbose=False, rumble_link=None):
-        self.pad = vg.VX360Gamepad()
+    def __init__(self, enable_vibration=True, verbose=False, rumble_link=None,
+                 virtual_ds4=False, imu=None):
+        self.virtual_ds4 = virtual_ds4
+        self.imu = imu
+        self.pad = vg.VDS4Gamepad() if virtual_ds4 else vg.VX360Gamepad()
         self.enable_vibration = enable_vibration
         self.verbose = verbose
         self.rumble_link = rumble_link      # 私有 GATT 震动通道（优先使用）
         self.dev = None
         self._pressed = set()
+        self._col01_btns = set()          # Col01 Play 键（独立于 Col03 报告）
+        self._last_report = None
         self._last_rumble = (0, 0)
         self._rumble_mode = "none"       # feature / output / none
         self._rumble_warned = False
+        self.tray = None                 # 托盘右键模式切换请求由主循环消费
+        self.requested_mode = None
 
         if self.enable_vibration:
             try:
@@ -1131,6 +1401,7 @@ class JZBridge:
         self.dev = dev
         self._last_rumble = (0, 0)
         self._pressed = set()
+        self._col01_btns = set()
         self._rumble_mode = "none"
         if not self.enable_vibration:
             return
@@ -1223,30 +1494,92 @@ class JZBridge:
             parsed = parse_report(data)
         if parsed is None:
             return
+        self._last_report = data
         btns, ax, (lt, rt) = parsed
 
-        self.pad.left_joystick_float(_norm(ax[0]), -_norm(ax[1]))
-        self.pad.right_joystick_float(_norm(ax[2]), -_norm(ax[3]))
-        self.pad.left_trigger_float(lt / 255.0)
-        self.pad.right_trigger_float(rt / 255.0)
+        lx, ly = _radial_stick(ax[0], ax[1])
+        rx, ry = _radial_stick(ax[2], ax[3])
+        ly, ry = -ly, -ry
+        self.pad.left_joystick_float(lx, ly)
+        self.pad.right_joystick_float(rx, ry)
+        self.pad.left_trigger_float(_norm_trigger(lt))
+        self.pad.right_trigger_float(_norm_trigger(rt))
 
-        new = btns
-        for name in new - self._pressed:
-            self.pad.press_button(NAME_TO_XUSB[name])
-        for name in self._pressed - new:
-            self.pad.release_button(NAME_TO_XUSB[name])
-        self._pressed = set(new)
+        new = set(btns) | self._col01_btns
+        if self.virtual_ds4:
+            # DS4 的十字键是单一方向值，不能按独立按钮 press/release
+            dpad = frozenset(new & {"UP", "DOWN", "LEFT", "RIGHT"})
+            self.pad.directional_pad(DS4_DPAD.get(dpad, DPAD.DS4_BUTTON_DPAD_NONE))
+            other = new - {"UP", "DOWN", "LEFT", "RIGHT"}
+            for name in other - self._pressed:
+                if name == "GUIDE":
+                    self.pad.press_special_button(vg.DS4_SPECIAL_BUTTONS.DS4_SPECIAL_BUTTON_PS)
+                elif name in NAME_TO_DS4:
+                    self.pad.press_button(NAME_TO_DS4[name])
+            for name in self._pressed - other:
+                if name == "GUIDE":
+                    self.pad.release_special_button(vg.DS4_SPECIAL_BUTTONS.DS4_SPECIAL_BUTTON_PS)
+                elif name in NAME_TO_DS4:
+                    self.pad.release_button(NAME_TO_DS4[name])
+            if self.imu is not None:
+                accel, gyro = self.imu.update((lx, ly, rx, ry), new)
+                self.pad.accelerometer(*accel)
+                self.pad.gyroscope(*gyro)
+            self._pressed = set(other)
+        else:
+            for name in new - self._pressed:
+                self.pad.press_button(NAME_TO_XUSB[name])
+            for name in self._pressed - new:
+                self.pad.release_button(NAME_TO_XUSB[name])
+            self._pressed = set(new)
         self.pad.update()
+
+    def set_col01_report(self, data):
+        """Col01 报告 (0x01, 2B) 的 Play 键 -> Xbox Guide / DS4 PS。"""
+        if not data or len(data) < 2 or data[0] != 0x01:
+            return
+        self._col01_btns = {"GUIDE"} if (data[1] & 0x01) else set()
+        if self._last_report is not None:
+            self.apply(self._last_report)
 
     def reset(self):
         """把虚拟手柄状态归零。"""
         self._pressed.clear()
+        self._col01_btns.clear()
         try:
             self.pad.reset()
             self.pad.update()
         except Exception:
             pass
         self._last_rumble = (0, 0)
+
+    def set_virtual_ds4(self, virtual_ds4):
+        """动态切换虚拟设备类型（Xbox 360 / DualShock 4），保持物理连接与震动通道。"""
+        virtual_ds4 = bool(virtual_ds4)
+        if virtual_ds4 == self.virtual_ds4:
+            return False
+        old = self.pad
+        try:
+            old.reset()
+            old.update()
+        except Exception:
+            pass
+        # vgamepad 的 VGamepad.__del__ 会 vigem_target_remove + free；
+        # 先清空引用再建新设备，避免旧虚拟手柄残留占用槽位
+        self.pad = None
+        old = None
+        self._pressed = set()
+        self._last_rumble = (0, 0)
+        self.virtual_ds4 = virtual_ds4
+        self.pad = vg.VDS4Gamepad() if virtual_ds4 else vg.VX360Gamepad()
+        if self.enable_vibration:
+            try:
+                self.pad.register_notification(self._on_rumble)
+            except Exception as e:
+                print("[提示] 震动回调注册失败（不影响使用）：", e)
+        log("[信息] 虚拟手柄模式已切换为：%s"
+            % ("PS4 (DualShock 4)" if virtual_ds4 else "Xbox 360"))
+        return True
 
 
 # ---------------------------------------------------------------------------
@@ -1271,7 +1604,7 @@ def _load_tray_image():
 
 
 class BridgeTray:
-    """右下角通知区域图标：显示桥接状态，右键可退出。"""
+    """右下角通知区域图标：显示桥接状态，右键可切换模拟模式或退出。"""
 
     def __init__(self, log_path=None):
         import pystray
@@ -1281,6 +1614,8 @@ class BridgeTray:
         self._MenuItem = MenuItem
         self.log_path = log_path
         self.status = "正在启动…"
+        self.bridge = None           # 由 run_bridge 在创建 JZBridge 后绑定
+        self.requested_mode = None   # "x360" / "ps4"，由主循环消费
 
         image = _load_tray_image()
         self.icon = pystray.Icon(
@@ -1294,10 +1629,31 @@ class BridgeTray:
         Menu, MenuItem = self._Menu, self._MenuItem
         return Menu(
             MenuItem(lambda item: "状态：" + self.status, None, enabled=False),
+            MenuItem(lambda item: "模拟模式：" + self.mode_label(), Menu(
+                MenuItem("Xbox 360", self._on_mode_x360,
+                         checked=lambda item: not self.is_ps4(), radio=True),
+                MenuItem("PS4（DualShock 4）", self._on_mode_ps4,
+                         checked=lambda item: self.is_ps4(), radio=True),
+            )),
             MenuItem("打开日志", self._on_open_log),
             Menu.SEPARATOR,
             MenuItem("退出（关闭手柄桥接）", self._on_quit),
         )
+
+    def is_ps4(self):
+        return bool(getattr(self.bridge, "virtual_ds4", False))
+
+    def mode_label(self):
+        return "PS4（DualShock 4）" if self.is_ps4() else "Xbox 360"
+
+    def request_mode(self, mode):
+        self.requested_mode = mode
+
+    def _on_mode_x360(self, icon, item):
+        self.request_mode("x360")
+
+    def _on_mode_ps4(self, icon, item):
+        self.request_mode("ps4")
 
     def start(self):
         self.icon.run_detached()
@@ -1311,7 +1667,7 @@ class BridgeTray:
     def set_status(self, text, notify=False):
         self.status = text
         try:
-            self.icon.title = "京造手柄桥接 · " + text
+            self.icon.title = "京造手柄桥接 · %s · %s" % (text, self.mode_label())
             self.icon.update_menu()
         except Exception:
             pass
@@ -1343,6 +1699,23 @@ def _set_status(tray, text, notify=False):
             pass
 
 
+def _consume_mode_request(bridge, tray):
+    """消费托盘右键的模拟模式切换请求（在主线程执行，避免与输入帧竞争）。"""
+    if bridge is None:
+        return
+    req = None
+    if tray is not None and getattr(tray, "requested_mode", None):
+        req = tray.requested_mode
+        tray.requested_mode = None
+    elif getattr(bridge, "requested_mode", None):
+        req = bridge.requested_mode
+        bridge.requested_mode = None
+    if req not in ("x360", "ps4"):
+        return
+    if bridge.set_virtual_ds4(req == "ps4"):
+        _set_status(tray, tray.status if tray is not None else "已连接")
+
+
 # ---------------------------------------------------------------------------
 # 运行模式
 # ---------------------------------------------------------------------------
@@ -1364,6 +1737,7 @@ def _pump(h, bridge, monitor, args):
     dbg_last = 0.0
     dbg_next = time.time() + 5.0
     while not STOP.is_set():
+        _consume_mode_request(bridge, bridge.tray)
         try:
             data = h.read(64, timeout_ms=READ_TIMEOUT_MS)
         except Exception as e:
@@ -1453,19 +1827,67 @@ def run_bridge(args, tray=None):
         except Exception as e:
             log("[音频触觉] 初始化失败（不影响其他功能）：%s" % e)
             audio = None
-    bridge = JZBridge(enable_vibration=not args.no_vibration, verbose=args.verbose, rumble_link=link)
+    virtual_ds4 = bool(getattr(args, "ds4", False) or getattr(args, "imu", False))
+    imu = None
+    if getattr(args, "imu", False) and jz_imu is not None:
+        if getattr(args, "imu_mode", "sim") == "real":
+            reader = jz_imu.Col02IMUReader(log_fn=lambda msg: log(msg))
+            reader.start()
+            time.sleep(0.3)
+            if reader.enabled:
+                imu = reader
+                log("[IMU] 真实加速度计（Col02）已启用")
+            else:
+                reader.stop()
+                log("[IMU] Col02 真实加速度计不可用，回退为右摇杆模拟倾斜")
+                imu = jz_imu.SimulatedIMU(sensitivity=getattr(args, "imu_sensitivity", 0.5))
+        else:
+            imu = jz_imu.SimulatedIMU(sensitivity=getattr(args, "imu_sensitivity", 0.5))
+            log("[IMU] 软件模拟体感已启用：右摇杆倾斜 -> DS4 重力/姿态（灵敏度 %.2f）"
+                % getattr(args, "imu_sensitivity", 0.5))
+    bridge = JZBridge(enable_vibration=not args.no_vibration, verbose=args.verbose,
+                      rumble_link=link, virtual_ds4=virtual_ds4, imu=imu)
+    bridge.tray = tray
+    if tray is not None:
+        tray.bridge = bridge
+    if virtual_ds4:
+        log("[信息] 虚拟设备类型：DualShock 4（可承载 IMU；震动回调与 X360 兼容）")
     log("[信息] 桥接已启动（右下角托盘图标可查看状态，右键可退出）。")
-    log("[信息] 手柄按任意键即可连接，虚拟 Xbox 360 手柄已就绪。")
+    log("[信息] 手柄按任意键即可连接，虚拟 %s 手柄已就绪。"
+        % ("DualShock 4" if virtual_ds4 else "Xbox 360"))
     _set_status(tray, "等待手柄唤醒")
+
+    # 停止标志守护轮询：BLE 断连/重连抖动时主循环进不到 GATT 写帧，
+    # 若只在主循环里查 stop.flag，停止桥接.vbs 会失效、只能强杀进程。
+    if link is not None and not universal:
+        def _watch_stop():
+            while not STOP.is_set():
+                try:
+                    if os.path.exists(RumbleLink.STOP_FILE):
+                        os.remove(RumbleLink.STOP_FILE)
+                        log("[信息] 收到停止请求，正在停震并退出……")
+                        STOP.set()
+                        link.stop()
+                        return
+                except Exception:
+                    pass
+                STOP.wait(0.25)
+        threading.Thread(target=_watch_stop, daemon=True).start()
 
     monitor = None
     if not universal or prof.ble_sleep:
         monitor = LinkMonitor()
         monitor.start()
+    col01_mon = None
+    if not universal and find_col01_device() is not None:
+        col01_mon = Col01Monitor(bridge)
+        col01_mon.start()
+        log("[信息] Col01 Play 键已接管（映射为 Xbox Guide / DS4 PS）。")
     announced_wait = False
     fail_streak = 0
 
     while not STOP.is_set():
+        _consume_mode_request(bridge, tray)
         try:
             dev = find_device()
 
@@ -1601,6 +2023,10 @@ def run_bridge(args, tray=None):
             pass
     if monitor is not None:
         monitor.stop()
+    if col01_mon is not None:
+        col01_mon.stop()
+    if imu is not None and hasattr(imu, "stop"):
+        imu.stop()
 
 
 def run_calibrate(args):
@@ -1673,6 +2099,16 @@ def main():
     parser.add_argument("--verbose", action="store_true", help="打印更多调试信息")
     parser.add_argument("--log", default=None, help="日志文件（无窗口运行时使用）")
     parser.add_argument("--no-tray", action="store_true", help="不显示右下角托盘图标（纯后台）")
+    parser.add_argument("--ds4", action="store_true",
+                        help="虚拟 DualShock 4 手柄（XInput 无 IMU 通道，需体感时启用）")
+    parser.add_argument("--imu", action="store_true",
+                        help="启用重力/姿态输入（隐含 --ds4；默认右摇杆模拟倾斜，Col02 可解锁时自动读真实 IMU）")
+    parser.add_argument("--imu-mode", choices=("sim", "real"), default="sim",
+                        help="IMU 来源：sim=右摇杆模拟倾斜；real=Col02 真实加速度计（需解锁 Col02）")
+    parser.add_argument("--imu-sensitivity", type=float, default=0.5,
+                        help="模拟倾斜灵敏度（默认 0.5，对应最大 ±30°）")
+    parser.add_argument("--imu-check", action="store_true",
+                        help="只检测 Col02/GATT 加速度计可用性并退出（不启动桥接）")
     args = parser.parse_args()
 
     # pythonw 无窗口运行时 stdout 为 None，改为写日志文件
@@ -1685,7 +2121,7 @@ def main():
         except Exception:
             pass
 
-    # 通用设备档案（默认 JZ-V3N 专用路径）
+    # 通用设备档案（默认 JZ-V3N，行为与第八版完全一致）
     if dp is not None:
         profiles = dp.load_profiles()
         if args.profile:
@@ -1702,6 +2138,17 @@ def main():
                     "product_id": args.pid if args.pid is not None else -1,
                     "usage_page": 0x0001, "usage": 0x05}
             globals()["ACTIVE_PROFILE"] = dp.match_profile(fake, profiles)[0]
+        if args.imu_check:
+            if jz_imu is None:
+                print("[IMU] jz_imu 模块不可用")
+            else:
+                info = jz_imu.full_probe()
+                print("[IMU] HID 集合：")
+                for c in info["hid_collections"]:
+                    print("  ", c)
+                print("[IMU] Col02 诊断：", info["col02"])
+                print("[IMU] 私有 GATT 诊断：", info["gatt"])
+            return
         if args.list_profiles:
             for k, p in sorted(profiles.items(), key=lambda x: -x[1].priority):
                 print("%-18s vid=%s pid=%s input=%-6s rumble=%-4s  %s"

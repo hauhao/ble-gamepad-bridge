@@ -181,6 +181,10 @@ HAPTIC_AUDIO_GAIN = 1.0        # 音频触觉层增益（haptic.ini 可调）
 HAPTIC_RIGHT_ENABLE = 1        # 右握把辅助马达：1=跟随 large 低频重震动，0=关闭（只振左握把）
 HAPTIC_RIGHT_GAIN = 1.25       # 右握把辅助通道增益（右马达实测弱于左马达，默认 1.25 补偿）
 AUDIO_STALE = 0.8              # 音频触觉层超过该秒数没更新则视为 0
+IDLE_ZERO_INTERVAL = 1.0       # 空闲时周期补写零帧的间隔（秒），防固件丢包/状态残留
+RESIDUAL_RUMBLE_LIMIT = 20.0   # 目标值连续不变超过该秒数视为驱动残留，强制停震
+DISABLE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "disable.flag")
+                               # 紧急熔断文件：存在时桥接拒绝启动，防止异常自启导致持续震动
 
 # 实测驱动 → 相对 0x70 的 dB（单调化后的表，用于反查驱动值）
 _HAPTIC_CURVE = (
@@ -706,6 +710,7 @@ class RumbleLink(threading.Thread):
         self._out = (0, 0)           # 当前下发的 (左,右) 驱动字节；(-1,-1) 表示重连后必须重发
         self._out_since = 0.0        # 当前驱动开始/最近一次变化的时间
         self._last_audio_write = 0.0 # 上一次音频触觉驱动写入的时间（限流用）
+        self._last_zero_err = 0.0    # 上一次零帧写入失败日志时间（限流）
         self._ready = False
         self._state = "init"
         self._loop = None            # 后台事件循环（submit 用来即时唤醒）
@@ -864,14 +869,19 @@ class RumbleLink(threading.Thread):
                     await asyncio.sleep(0.05)
                     # 固件不会自动停震：若上一次桥接异常退出/被强杀时马达仍在转，
                     # 重连后必须立刻显式写全 0 帧把它停掉，否则手柄会一直震个不停。
-                    # 写两遍防止第一包被固件吞掉。
-                    for _ in range(2):
+                    # 失败要重试并记录：若清零未确认，主循环会持续补写零帧直到成功。
+                    zero_ok = False
+                    for _ in range(4):
                         try:
                             await aw(ch.write_value_with_result_async(
                                 buf(bytes((0x02, 0x08, 0, 0, 0, 0)))), 3.0, "清零写入")
-                        except Exception:
-                            pass
-                        await asyncio.sleep(0.04)
+                            zero_ok = True
+                            break
+                        except Exception as e:
+                            log("[震动] 连接清零写入失败（重试）：%r" % (e,))
+                            await asyncio.sleep(0.08)
+                    if not zero_ok:
+                        log("[震动] 连接清零未确认，主循环将持续补写零帧。")
                     with self._lock:
                         self._out = (-1, -1)       # 就绪后强制重发当前目标值
                         self._out_since = 0.0
@@ -910,6 +920,7 @@ class RumbleLink(threading.Thread):
                         with self._lock:
                             large, small = self._game
                             last_set = self._last_set
+                            game_ts = self._game_ts
                             audio = self._audio
                             audio_ts = self._audio_ts
                             if now - last_set > RUMBLE_STALE_STOP:
@@ -917,6 +928,13 @@ class RumbleLink(threading.Thread):
                                 if self._game != (0, 0):
                                     self._game = (0, 0)
                                     self._last_set = now
+                                large = small = 0
+                            elif (large, small) != (0, 0) and now - game_ts > RESIDUAL_RUMBLE_LIMIT:
+                                # 驱动残留保护：虚拟手柄/驱动回放旧震动且强度长期一字不变时，
+                                # touch() 会不断续期看门狗，必须按“目标值变化时间”强制停震。
+                                log("[震动] 检测到长时间不变的残留震动目标，强制停震。")
+                                self._game = (0, 0)
+                                self._last_set = now
                                 large = small = 0
                             if audio > 0.0 and now - audio_ts > AUDIO_STALE:
                                 # 音频触觉线程停了或长时间无回调：清掉残留目标
@@ -986,9 +1004,15 @@ class RumbleLink(threading.Thread):
                         else:
                             pl, pr = 0, 0
                         need = (wl, wr) != (pl, pr)
+                        if self._out[0] < 0 and wl == 0 and wr == 0:
+                            # 尚未确认硬件已停震：必须补写零帧，不能因目标 (0,0) 与占位值相同而跳过
+                            need = True
+                        elif wl == 0 and wr == 0 and now - self._out_since >= IDLE_ZERO_INTERVAL:
+                            # 空闲周期零帧保底：即使之前写过 0，也定期补写，防固件丢包/状态残留
+                            need = True
                         edge = ((pl == 0) != (wl == 0)) or ((pr == 0) != (wr == 0))
-                        if need and not edge:
-                            # 非边沿（两侧前后都非零）才限流；起震/停震边沿立即写。
+                        if need and not edge and (wl or wr):
+                            # 非零且非边沿才限流；起震/停震边沿与零帧保底一律立即写。
                             # 参照 SDL 对蓝牙 Xbox 手柄震动的做法，写太密会压垮固件/挤占 BLE 事件。
                             if now - self._out_since < HAPTIC_WRITE_MIN_INTERVAL:
                                 need = False
@@ -1004,16 +1028,25 @@ class RumbleLink(threading.Thread):
                         if need:
                             frame = bytes((0x02, 0x08, wl, wr, 0x00, 0x00))
                             t_w0 = time.time()
-                            await aw(ch.write_value_with_result_async(buf(frame)), 3.0, "震动写入")
-                            if os.environ.get("JZ_HAPTIC_DEBUG"):
-                                log("[调试] 震动写 L=0x%02X R=0x%02X game=(%.0f,%.0f) audio=%.2f t=%.3f prev=(0x%02X,0x%02X) 耗时=%dms 启动延迟=%dms" % (
-                                    wl, wr, large, small, audio, time.time(), max(0, pl), max(0, pr),
-                                    int((time.time() - t_w0) * 1000),
-                                    int((t_w0 - self._game_ts) * 1000) if self._game_ts else -1))
-                            self._out = (wl, wr)
-                            self._out_since = time.time()
-                            if gr <= 0 or a > gr:
-                                self._last_audio_write = self._out_since
+                            try:
+                                await aw(ch.write_value_with_result_async(buf(frame)), 3.0, "震动写入")
+                                if os.environ.get("JZ_HAPTIC_DEBUG"):
+                                    log("[调试] 震动写 L=0x%02X R=0x%02X game=(%.0f,%.0f) audio=%.2f t=%.3f prev=(0x%02X,0x%02X) 耗时=%dms 启动延迟=%dms" % (
+                                        wl, wr, large, small, audio, time.time(), max(0, pl), max(0, pr),
+                                        int((time.time() - t_w0) * 1000),
+                                        int((t_w0 - self._game_ts) * 1000) if self._game_ts else -1))
+                                self._out = (wl, wr)
+                                self._out_since = time.time()
+                                if gr <= 0 or a > gr:
+                                    self._last_audio_write = self._out_since
+                            except Exception as e:
+                                # 零帧写失败必须保留“未确认”状态，让下个周期继续重试；
+                                # 否则一次丢包就会让固件留在非零震动状态直到下次事件。
+                                if wl == 0 and wr == 0:
+                                    self._out = (-1, -1)
+                                if time.time() - self._last_zero_err > 5.0:
+                                    self._last_zero_err = time.time()
+                                    log("[震动] 写入失败（稍后重试）：%r" % (e,))
                         # 有新目标或脉冲保底到点时立即唤醒，否则最多等 20ms
                         try:
                             await asyncio.wait_for(wake.wait(), timeout=0.02)
@@ -1699,6 +1732,11 @@ def main():
             globals()["ACTIVE_PROFILE"] = profiles.get("jz_v3n")
     globals()["VID"] = args.vid if args.vid is not None else VID
     globals()["PID"] = args.pid if args.pid is not None else PID
+
+    # 紧急熔断：存在 disable.flag 时拒绝启动，防止异常自启导致持续震动
+    if os.path.exists(DISABLE_FILE):
+        log("[信息] 检测到 disable.flag，桥接已禁用（防止异常自启与持续震动）；删除该文件后恢复。")
+        return
 
     # 单实例保护：已在运行时直接退出（快捷方式可放心重复点）
     lock = _acquire_single_instance()

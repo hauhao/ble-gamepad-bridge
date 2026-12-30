@@ -180,7 +180,6 @@ native_skip = 0             ; 1 = 跳过（Windows 原生 XInput）
 ├── probe_device.py       # 新设备探测工具
 ├── haptic.ini            # JZ-V3N 触觉参数
 ├── devices.ini           # 设备档案配置
-├── jz_pad.ico            # 托盘图标（由 Pillow 绘制）
 ├── install.bat           # 依赖安装与环境检查
 ├── run.bat / calibrate.bat
 ├── 启动桥接.vbs / 停止桥接.vbs
@@ -217,7 +216,7 @@ A：请确认已安装 `requirements.txt` 中的 `winrt-*` 包，且系统蓝牙
 
 ### 本项目代码
 
-`jz_bridge.py`、`device_profiles.py`、`jz_audio_haptic.py`、`probe_device.py`、`haptic.ini`、`devices.ini`、批处理/VBS 脚本及 `jz_pad.ico` 均为本项目**独立编写的原创代码**，**未复制任何第三方项目的源代码**。
+`jz_bridge.py`、`device_profiles.py`、`jz_audio_haptic.py`、`probe_device.py`、`haptic.ini`、`devices.ini`、批处理/VBS 脚本及托盘图标绘制逻辑均为本项目**独立编写的原创代码**，**未复制任何第三方项目的源代码**。
 
 ### 使用的开源依赖库
 

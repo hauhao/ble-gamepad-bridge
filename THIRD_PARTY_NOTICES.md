@@ -6,10 +6,12 @@
 
 以下文件为本项目独立编写的原创代码/配置/文档，**未复制第三方项目源码**：
 
-- `jz_bridge.py`、`jz_rumble.py`、`device_profiles.py`、`probe_device.py`
+- `jz_bridge.py`、`jz_rumble.py`、`jz_game_profiles.py`、`jz_game_library.py`、`device_profiles.py`、`probe_device.py`
 - `haptic.ini`、`devices.ini`、`requirements.txt`
 - `install.bat`、`run.bat`、`calibrate.bat`、`启动桥接.vbs`、`停止桥接.vbs`
 - 托盘图标由 `jz_bridge.py` 使用 Pillow 运行时绘制，未使用外部图标素材
+
+`jz_game_library.py` 中的游戏名称、类型标签与手柄支持信息采集自公开目录 https://www.xgpgame.com/ ，仅用作前台窗口识别与震动参数检索元数据，不含该站任何源码或资源文件。
 
 ## 2. Python 依赖（通过 pip 安装，仓库不捆绑）
 

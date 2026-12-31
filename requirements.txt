@@ -6,6 +6,6 @@ winrt-runtime>=4.0
 winrt-Windows.Devices.Bluetooth>=4.0
 winrt-Windows.Devices.Bluetooth.Advertisement>=4.0
 winrt-Windows.Devices.Bluetooth.GenericAttributeProfile>=4.0
-winrt-Windows.Devices.Enumeration>=4.0
 winrt-Windows.Foundation>=4.0
+winrt-Windows.Foundation.Collections>=4.0
 winrt-Windows.Storage.Streams>=4.0

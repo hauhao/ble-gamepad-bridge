@@ -1,89 +1,31 @@
 # -*- coding: utf-8 -*-
-"""
-京东京造 JZ-V3N 手柄 -> 虚拟 Xbox 360 手柄 桥接程序（含震动转发）
-=================================================================
+"""BLE HID 游戏手柄 -> 虚拟 Xbox 360 / DualShock 4 桥接（默认京造 JZ-V3N）。
 
-原理：
-    JZ-V3N 为电视/Android TV 设计，通过蓝牙 BLE（HID over GATT）连接，
-    Windows 识别的是一般 HID 游戏手柄（DirectInput），主流 PC 游戏只认 XInput。
-    本程序读取其 HID 输入报告，实时翻译成 Xbox 360 手柄信号，通过 ViGEmBus
-    虚拟总线输出；并把游戏发给虚拟手柄的震动，转发回物理手柄的马达。
+原理：读取手柄的 BLE HID 输入报告，实时映射为虚拟手柄（ViGEmBus）；游戏下发的
+XInput 震动经私有 GATT 0x7310/0x7312 线性写回物理马达。
 
-硬件（2023 拆机帖 tieba.baidu.com/p/8361075123 + 实机复测）：
-    北通板 / TLSR8271F512ET48（泰凌微 BLE 5.1，START 云游戏定制）、普耀摇杆
-    （中心死区约 7%、无十字吸附）、两个线性扳机电位器、微动肩键与 ABXY、
-    两个可编程背键、4:2 非对称双 ERM 震动马达、450mAh 电池、260g（含可拆配重）。
-    输入侧：摇杆用 7% 径向平滑死区+重映射；线性扳机 0~255 模拟量透传，
-    支持 haptic.ini [input] 零点/满程/死区校准；Col01 的 Play 键映射为
-    Xbox Guide / DS4 PS；M1/M2 背键为硬件本地录制（固件不单独上报，
-    重放已录按键），Fn 为固件内部修饰键。参考 missxueo/jzv3n-xbox-driver。
-    震动侧：4:2 非对称 ERM 与声学实测一致（左 4 偏心块强而快、右 2 偏心块弱而沉），
-    默认 console 预设对标 Xbox 360 / PS4 默认形态（XInput 值近似线性占空比、
-    无低强度 dB 放大、中弱事件最小静默间隔、右马达只参与明确重震）；
-    第八版原曲线完整保留为 classic 预设（haptic.ini profile=classic）。
+输入报告 ID 3（11 字节）：
+    [2]=十字键(0~7,15=松开) [3]=A/B/X/Y/LB/RB [4]=Back/Start/L3/R3
+    [5..8]=左右摇杆 int8（Y 向下为正） [9..10]=LT/RT 0~255
+震动帧（6 字节）：[0x02, 0x08, 左马达, 右马达, 0, 0]，固件不会自动停震，
+需显式写 0；线性映射与起震门槛见 jz_rumble.py，可调参数见 haptic.ini。
 
-协议（逆向自 JZ-V3N / 小米手柄）：
-    输入报告 ID 3（11 字节，BLE 实测格式）：
-        [0]=0x03 报告 ID
-        [1]=保留
-        [2]=十字键（0~7 方向，15=松开）
-        [3]=按钮组1：bit0=A bit1=B bit3=X bit4=Y bit6=LB bit7=RB
-        [4]=按钮组2：bit2=Back bit3=Start bit5=L3 bit6=R3；bit0/bit1 为左右扳机数字标志
-        [5]=左摇杆X [6]=左摇杆Y [7]=右摇杆X [8]=右摇杆Y  （int8，中心 0，Y 向下为正）
-        [9]=左扳机 [10]=右扳机（0~255）
-    震动（BLE 实测可用通道）：
-        该手柄 BLE 模式下 HID 报告里没有任何可写的输出/特征报告（HOGP 无输出
-        报告特征），震动走厂商私有 GATT 服务 0x7310 的写特征 0x7312，6 字节帧：
-            [0x02, 0x08, 左/大马达 0~255, 右马达 0~255, 0x00, 0x00]
-        协议逆向自「天翼云游戏 TV 版」APK（CloudUsbManager.blueVibrator）。
-        实测要点：固件不会自动停震，必须显式写 00 00；起震/停震有约 0.2 秒延迟。
-        双马达：字节 2 = 左握把马达，字节 3 = 右握把马达，两路都能独立驱动
-        （2026-12-30 握持复测确认：仅写左通道→左手震，仅写右通道→右手震，右手力度偏弱、
-        转速偏低：声学实测左马达 0x70→0xFF 基频约 106→239Hz，右马达约 111→133Hz，
-        即右马达是较“沉”的重转子；旧版只写左通道故右马达从未被驱动）。
-        本程序把左握把当主通道（保持用户认可的第一版合并映射），右握把作为辅助通道
-        只跟随 large（低频重震动），在撞击/轰鸣时补一层低频厚度。
-        另保留旧协议 [0x20, 小, 大] 的 HID 特征/输出报告路径作兜底（其他固件用）。
-
-连接管理（重点）：
-    手柄空闲休眠时会断开 BLE 链路，但 Windows 里 HID 设备节点仍然存在。
-    本程序用后台线程低频查询 BLE 链路状态并缓存结果；确认链路真的建立后
-    才打开句柄。输入线程只做"带超时的阻塞读取 + 转发"，绝不调用 WinRT，
-    避免状态查询卡住输入。读取失败会退避重试；休眠时静默等待，按任意键
-    唤醒后自动接回。若活跃使用后突然长时间无输入但链路仍显示已连接，
-    会重新打开一次 HID 句柄，以恢复可能失效的句柄。
+连接管理：震动通道在自身 WinRT 循环里顺带检查 BLE 链路状态，输入线程只做
+「带超时的阻塞读 + 转发」，不调用 WinRT。手柄休眠时静默等待按键唤醒。
 
 用法：
-    python jz_bridge.py                 正常桥接（右下角托盘图标显示状态，右键可退出）
+    python jz_bridge.py                 正常桥接（托盘右键可切模式/退出）
+    python jz_bridge.py --ds4           虚拟 DualShock 4
     python jz_bridge.py --no-vibration  关闭震动转发
-    python jz_bridge.py --no-audio-haptic  关闭系统音频驱动的触觉（只保留游戏震动）
     python jz_bridge.py --no-xbox       校准模式：只打印原始报告
-    python jz_bridge.py --rumble-test   连上后震动 0.5 秒自检
-    python jz_bridge.py --no-tray       不显示托盘图标（纯后台）
+    python jz_bridge.py --rumble-test   连上后震动自检
+    python jz_bridge.py --no-tray       不显示托盘图标
 
-音频触觉（jz_audio_haptic.py，可选，默认关闭）：
-    通过 WASAPI 回环采集系统默认扬声器的全部播放混音，检测 45~110Hz 低频冲击
-    作为辅助握把的短脉冲补充。由于回环是设备级混音，无法区分游戏与开黑语音、
-    音乐、系统提示音等来源，因此默认关闭以免误触；游戏 XInput 震动始终独立工作。
-    如确需启用，请在 haptic.ini 设 [audio] enable=1，并配合虚拟音频设备把游戏
-    音频单独路由到专用回环设备。
-
-退出：
-    右下角托盘的「京造手柄」图标 → 右键 → 退出（关闭手柄桥接）
-    或双击 jz-controller\停止桥接.lnk
-
-通用化（device_profiles.py + devices.ini）：
-    京造 JZ-V3N（20BC:505E）仍走上面完全未改动的第八版专用路径；
-    其他标准 HID 游戏手柄由设备档案驱动，HID 描述符自动解析按键/摇杆，
-    震动可按档案走 HID 输出/特征报告或私有 GATT 写特征。
-    python jz_bridge.py --list-devices   列出本机手柄与匹配档案
-    python jz_bridge.py --list-profiles  列出内置与自定义档案
-    python jz_bridge.py --profile NAME   强制使用指定档案
-    python probe_device.py --list        探测新手柄并生成 devices.ini 模板
+其他手柄（device_profiles.py + devices.ini）：--list-devices / --list-profiles /
+--profile NAME / probe_device.py。
 """
 
 import argparse
-from collections import deque
 import math
 import os
 import sys
@@ -142,22 +84,9 @@ STALE_SILENCE = 120.0  # 活跃使用后静默超过该秒数且链路仍在：�
                        # （每次刷新会重开句柄并复位虚拟手柄，若恰在此时按键会感到一次
                        #  “延迟/丢一下”；20s 太敏感，60s 在 GTA5 过场/挂机仍会误触发）
 READ_ERR_LIMIT = 3     # 连续读失败多少次判定为断开
-RUMBLE_ID = 0x20       # 旧协议震动报告 ID（HID 特征/输出报告兜底用）
-RUMBLE_STALE_STOP = 8.0   # 私有通道安全阀：超过该秒数没收到新的震动回调，自动写 0 停震
-#   ViGEm 对“同值重复提交”会去重，但持续震动时 _on_rumble 每次回调都会 touch() 续期，
-#   因此 8 秒足够区分“持续同值震动”与“游戏已停震但最后一帧 0 丢失”。
+RUMBLE_STALE_STOP = 8.0   # 安全阀：超过该秒数没收到新的震动回调，自动写 0 停震
+from jz_rumble import RUMBLE_CONFIG, map_rumble, should_write
 
-# ---- 震动：线性直通（详见 jz_rumble.py）----
-# 实测：驱动字节 < 0x70 马达不转；0x70 起转后随字节连续增强。
-# 参照同款手柄开源项目 nmb0725/JD-jzv3n-gamepad（VID 0x20BC/PID 0x505E）与
-# Linux hid-betopff：XInput large/small 一对一线性映射到左右马达，仅在变化时
-# 写帧，不做低端 dB 放大、事件整形、脉冲保底或冷却。起震门槛默认 110/255
-# （仅略低于硬件 0x70 起转字节），滤掉 GTA5 驾驶时 19~109 的引擎/路面底噪，
-# 同时保留《时之笛》等游戏中 110~150 的中等强度反馈；无人为低端放大。
-from jz_rumble import RUMBLE_CONFIG, MOTOR_ON_BYTE, map_rumble, should_write
-
-AUDIO_STALE = 0.8              # 音频触觉层超过该秒数没更新则视为 0
-HAPTIC_AUDIO_ENABLE = RUMBLE_CONFIG.audio_enabled
 DISABLE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "disable.flag")
                                # 紧急熔断文件：存在时桥接拒绝启动，防止异常自启导致持续震动
 
@@ -289,21 +218,11 @@ def parse_report(data):
     if n == 0:
         return None
 
-    rid = data[0]
-    if rid == 3 and n >= 11:
-        # BLE 实测报告格式
-        b1, b2, dpad = data[3], data[4], data[2]
-        ax = (data[5], data[6], data[7], data[8])
-        lt, rt = data[9], data[10]
-        guide = False
-    elif rid == 4 and n >= 21:
-        # 小米协议完整报告（含加速度计 / 电量 / MI 键）
-        b1, b2, dpad = data[1], data[2], data[4]
-        ax = (data[5], data[6], data[7], data[8])
-        lt, rt = data[11], data[12]
-        guide = bool(data[20] & 1)
-    else:
+    if data[0] != 3 or n < 11:
         return None
+    b1, b2, dpad = data[3], data[4], data[2]
+    ax = (data[5], data[6], data[7], data[8])
+    lt, rt = data[9], data[10]
 
     btns = set()
     if b1 & 0x01:
@@ -326,8 +245,6 @@ def parse_report(data):
         btns.add("L3")
     if b2 & 0x40:
         btns.add("R3")
-    if guide:
-        btns.add("GUIDE")
 
     if dpad != 15:
         if dpad in (0, 1, 7):
@@ -438,79 +355,6 @@ def find_device():
     return devs[0]
 
 
-_CAPS_CACHE = {}
-_CAPS_SNIPPET = r'''
-import ctypes, sys
-from ctypes import wintypes
-path = sys.argv[1]
-k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-k32.CreateFileW.restype = wintypes.HANDLE
-k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
-                            ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
-k32.CloseHandle.argtypes = [wintypes.HANDLE]
-hd = ctypes.WinDLL("hid")
-hd.HidD_GetPreparsedData.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_void_p)]
-hd.HidD_GetPreparsedData.restype = wintypes.BOOLEAN
-hd.HidD_FreePreparsedData.argtypes = [ctypes.c_void_p]
-hd.HidP_GetCaps.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-hd.HidP_GetCaps.restype = ctypes.c_long
-h = k32.CreateFileW(path, 0x80000000 | 0x40000000, 3, None, 3, 0, None)
-if not h or h == wintypes.HANDLE(-1).value:
-    sys.exit(2)
-pp = ctypes.c_void_p()
-if not hd.HidD_GetPreparsedData(h, ctypes.byref(pp)):
-    sys.exit(3)
-raw = (ctypes.c_ushort * 16)()
-hr = hd.HidP_GetCaps(pp, raw)
-hd.HidD_FreePreparsedData(pp)
-k32.CloseHandle(h)
-if hr != 0x00110000:
-    sys.exit(4)
-sys.stdout.write("%d %d %d" % (raw[2], raw[3], raw[4]))
-'''
-
-
-def _helper_python():
-    """返回用于跑一次性探测子进程的 python 解释器（优先 python.exe 而非 pythonw.exe）。"""
-    exe = sys.executable or ""
-    if exe.lower().endswith("pythonw.exe"):
-        cand = exe[:-len("pythonw.exe")] + "python.exe"
-        if os.path.exists(cand):
-            return cand
-    return exe or "python"
-
-
-def hid_report_caps(dev):
-    """查询该 HID 集合的报告能力，返回 (in_len, out_len, feat_len) 或 None。
-
-    用来判断震动可以走 feature report 还是 output report；两者都为 0 表示
-    当前连接没有可写的 HID 报告。
-
-    查询放在独立子进程里执行：ctypes 调 Win32 若发生原生访问违例
-    （实测遇到过一次 _ctypes.pyd 0xc0000005），try/except 拦不住，
-    会连带整个桥接进程退出。放进子进程后崩了也只影响子进程，桥接照常运行。
-    结果按设备路径缓存（同一集合适配器不变时只查一次）。
-    """
-    path = _path_str(dev)
-    key = path.lower()
-    if key in _CAPS_CACHE:
-        return _CAPS_CACHE[key]
-    result = None
-    try:
-        import subprocess
-        cp = subprocess.run([_helper_python(), "-c", _CAPS_SNIPPET, path],
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                            timeout=8, creationflags=0x08000000)
-        if cp.returncode == 0:
-            parts = cp.stdout.decode("ascii", "ignore").split()
-            if len(parts) == 3:
-                result = (int(parts[0]), int(parts[1]), int(parts[2]))
-    except Exception:
-        result = None
-    _CAPS_CACHE[key] = result
-    return result
-
-
 def _open(dev):
     """打开手柄 HID 集合（保持阻塞模式，配合带超时的 read 实现事件驱动）。"""
     h = hid.device()
@@ -573,9 +417,6 @@ class Col01Monitor(threading.Thread):
             self._stop.wait(0.3)
 
 
-# ---------------------------------------------------------------------------
-# BLE 链路状态后台监测（避免状态查询阻塞输入转发）
-# ---------------------------------------------------------------------------
 def _addr_from_dev(dev):
     """从 hid.enumerate 条目的序列号里解析 6 字节蓝牙地址，失败返回 None。"""
     serial = dev.get("serial_number") or ""
@@ -586,91 +427,6 @@ def _addr_from_dev(dev):
         except ValueError:
             return None
     return None
-
-
-class LinkMonitor(threading.Thread):
-    """后台线程：低频查询手柄 BLE 链路状态并缓存，输入线程只读缓存。
-
-    status(): True=已连接 / False=未连接（休眠或断开） / None=未知或超出有效期。
-    一个 BluetoothLEDevice 对象复用到底（不再每次新建），减少 WinRT 开销与
-    对蓝牙适配器的干扰；WinRT 不可用时恒为 None（调用方按"未知"处理）。
-    """
-
-    def __init__(self, interval=1.0):
-        super().__init__(daemon=True)
-        self.interval = interval
-        self._stop = threading.Event()
-        self._lock = threading.Lock()
-        self._addr = None
-        self._status = None
-        self._ts = 0.0
-
-    def set_addr(self, addr):
-        with self._lock:
-            self._addr = addr
-
-    def stop(self):
-        self._stop.set()
-
-    def _set(self, status):
-        with self._lock:
-            self._status = status
-            self._ts = time.time()
-
-    def status(self, max_age=5.0):
-        with self._lock:
-            if self._ts <= 0 or time.time() - self._ts > max_age:
-                return None
-            return self._status
-
-    def run(self):
-        try:
-            import asyncio
-            from winrt.windows.devices.bluetooth import BluetoothLEDevice
-        except Exception:
-            return
-        loop = asyncio.new_event_loop()
-        dev = None
-        retry_at = 0.0
-        while not self._stop.is_set():
-            with self._lock:
-                addr = self._addr
-            if addr is None:
-                self._stop.wait(self.interval)
-                continue
-            if dev is None:
-                if time.time() < retry_at:
-                    self._stop.wait(0.2)
-                    continue
-                try:
-                    dev = loop.run_until_complete(
-                        BluetoothLEDevice.from_bluetooth_address_async(addr))
-                except Exception:
-                    dev = None
-                if dev is None:
-                    retry_at = time.time() + 3.0
-                    self._set(None)
-                    self._stop.wait(self.interval)
-                    continue
-            try:
-                self._set(int(dev.connection_status) == 1)
-            except Exception:
-                try:
-                    dev.close()
-                except Exception:
-                    pass
-                dev = None
-                self._set(None)
-            self._stop.wait(self.interval)
-        if dev is not None:
-            try:
-                dev.close()
-            except Exception:
-                pass
-        try:
-            loop.close()
-        except Exception:
-            pass
 
 
 # ---------------------------------------------------------------------------
@@ -688,9 +444,7 @@ class RumbleLink(threading.Thread):
 
     SVC = "00007310-0000-1000-8000-00805f9b34fb"
     CHR = "00007312-0000-1000-8000-00805f9b34fb"
-    # 优雅停止标志文件：由 停止桥接.vbs 创建；桥接轮询到后先写 0 停震再退出
     STOP_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stop.flag")
-    # 紧急停震标志文件：放入 zero.flag 即连发 3 帧零帧（不退出桥接）
     ZERO_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "zero.flag")
 
     def __init__(self, log_fn=None):
@@ -701,23 +455,18 @@ class RumbleLink(threading.Thread):
         self._addr = None
         self._game = (0, 0)          # 游戏最新 (大马达, 小马达)，各 0~255
         self._last_set = 0.0
-        self._game_ts = 0.0          # 当前游戏目标值最近一次变化的时间（调试测延迟用）
-        self._audio = 0.0            # 音频触觉层最新包络 0~1（来自 jz_audio_haptic）
-        self._audio_ts = 0.0
         self._out = (0, 0)           # 当前下发的 (左,右) 驱动字节；(-1,-1) 表示重连后必须重发
-        self._out_since = 0.0        # 当前驱动开始/最近一次变化的时间
+        self._out_since = 0.0
         self._zero_confirm = 0       # 停震后待补发的确认零帧数（防固件丢包/残留）
-        self._zero_next = 0.0        # 下一帧确认零帧的最早时间
-        self._last_audio_write = 0.0 # 上一次音频触觉驱动写入的时间（限流用）
-        self._last_zero_err = 0.0    # 上一次零帧写入失败日志时间（限流）
-        self._last_audit = 0.0       # 上一次非零震动写入审计日志时间（限流）
-        self._last_slow_log = 0.0    # 上一次 GATT 写入偏慢日志时间（限流）
-        self._last_err_log = 0.0     # 上一次 GATT 异常日志时间（限流）
+        self._zero_next = 0.0
+        self._last_slow_log = 0.0
+        self._last_err_log = 0.0
         self._last_err_key = ""
         self._ready = False
+        self._connected = None       # True/False/None：供输入线程判断手柄是否休眠
         self._state = "init"
-        self._loop = None            # 后台事件循环（submit 用来即时唤醒）
-        self._wake = None            # asyncio.Event：有新目标值时立即唤醒写循环
+        self._loop = None
+        self._wake = None
 
     # ---- 外部接口 ----
     def set_addr(self, addr):
@@ -732,6 +481,24 @@ class RumbleLink(threading.Thread):
     def available(self):
         return self._ready
 
+    @property
+    def connected(self):
+        """BLE 链路状态：True=已连接 / False=休眠断开 / None=未知。"""
+        return self._connected
+
+    def request_stop(self):
+        """收到 stop.flag：停震并结束自身循环。"""
+        self.stop()
+
+    def request_zero(self):
+        """收到 zero.flag：清零目标并补发确认零帧。"""
+        with self._lock:
+            self._game = (0, 0)
+            self._last_set = time.time()
+        self._zero_confirm = 3
+        self._zero_next = 0.0
+        self._notify()
+
     def _notify(self):
         loop, wake = self._loop, self._wake
         if loop is not None and wake is not None:
@@ -745,30 +512,9 @@ class RumbleLink(threading.Thread):
         large = max(0, min(255, int(large)))
         small = max(0, min(255, int(small)))
         with self._lock:
-            if (large, small) != self._game:
-                self._game_ts = time.time()
             self._game = (large, small)
             self._last_set = time.time()
         self._notify()
-        if os.environ.get("JZ_HAPTIC_DEBUG"):
-            log("[调试] submit large=%d small=%d t=%.3f" % (large, small, time.time()))
-
-    def submit_audio(self, level):
-        """提交音频触觉层包络（0~1，来自 jz_audio_haptic）。非阻塞，音频线程调用。"""
-        try:
-            v = float(level)
-        except Exception:
-            return
-        if v < 0.0:
-            v = 0.0
-        elif v > 1.0:
-            v = 1.0
-        with self._lock:
-            changed = abs(v - self._audio) > 1e-3
-            self._audio = v
-            self._audio_ts = time.time()
-        if changed:
-            self._notify()
 
     def touch(self):
         """心跳续期：只刷新看门狗时间，不改变目标值（同强度的重复回调也说明游戏仍在震）。"""
@@ -804,19 +550,32 @@ class RumbleLink(threading.Thread):
             return w.detach_buffer()
 
         async def pump():
-            SVC, CHR = self.SVC, self.CHR
             wake = asyncio.Event()
             self._wake = wake
 
             async def aw(coro, timeout, name):
-                """给 WinRT 异步调用加超时：GATT 调用在链路抖动时会一直挂住不返回，
-                导致震动通道永久卡死（旧版 13:54 实测卡了十余分钟不重试）。"""
+                """给 WinRT 异步调用加超时，避免链路抖动时永久挂住。"""
                 try:
                     return await asyncio.wait_for(coro, timeout)
                 except asyncio.TimeoutError:
                     raise RuntimeError("%s 超时(%.1fs)" % (name, timeout))
 
-            fail_backoff = 1.5   # 连续失败时退避，避免反复 GATT 枚举占满蓝牙栈、拖慢 HID 输入
+            async def discover(call, items_attr, prefix, timeout):
+                """先查系统缓存，缓存未命中再回退空口发现，减少与 HID 输入争抢。"""
+                for mode, limit in ((BluetoothCacheMode.CACHED, 3.0),
+                                    (BluetoothCacheMode.UNCACHED, timeout)):
+                    try:
+                        res = await aw(call(mode), limit, "枚举 GATT")
+                        for item in getattr(res, items_attr):
+                            if str(item.uuid).startswith(prefix):
+                                return item
+                    except Exception:
+                        if mode == BluetoothCacheMode.UNCACHED:
+                            raise
+                return None
+
+            fail_backoff = 1.5
+            zero_frame = bytes((0x02, 0x08, 0, 0, 0, 0))
             while not self._stop.is_set():
                 with self._lock:
                     addr = self._addr
@@ -829,73 +588,36 @@ class RumbleLink(threading.Thread):
                                    5.0, "打开蓝牙设备")
                     if dev is None:
                         raise RuntimeError("device null")
-                    # 先等系统里已有的 BLE 链路处于已连接状态（手柄唤醒后才有）；
-                    # 不主动拉起连接，避免手柄休眠时被反复唤醒耗电
+                    # 等系统已有 BLE 链路连上（不主动拉起，避免反复唤醒休眠手柄），
+                    # 同时把链路状态同步给输入线程，无需额外监测线程。
                     t0 = time.time()
                     while (not self._stop.is_set()) and int(dev.connection_status) != 1 \
                             and time.time() - t0 < 6.0:
+                        self._connected = False
                         await asyncio.sleep(0.2)
-                    if int(dev.connection_status) != 1:
+                    self._connected = (int(dev.connection_status) == 1)
+                    if not self._connected:
                         raise RuntimeError("not connected")
-                    # 给 HID 链路一点稳定时间再做 GATT 发现，避免刚连上时枚举不到 7310
-                    await asyncio.sleep(0.3)
-                    # 注意：这里不再主动 request_preferred_connection_parameters。
-                    # 实测控制器冷重连的默认协商结果就是 interval=10 / latency=6 / timeout=500，
-                    # 主动请求吞吐优先并不会改变它，反而在部分固件上会触发重连抖动。
+                    await asyncio.sleep(0.3)   # 给 HID 链路稳定时间再枚举 GATT
                     sess = await aw(GattSession.from_device_id_async(dev.bluetooth_device_id),
                                     5.0, "建立 GattSession")
                     sess.maintain_connection = True
-                    # 先查系统缓存，避免每次重连都做空口 GATT 发现（会与 HID 输入包争抢、
-                    # 在链路抖动时直接超时）；缓存里没有 7310 再回退到 UNCACHED 发现。
-                    svc = None
-                    for mode, timeout in ((BluetoothCacheMode.CACHED, 3.0),
-                                          (BluetoothCacheMode.UNCACHED, 8.0)):
-                        try:
-                            res = await aw(dev.get_gatt_services_async(mode),
-                                           timeout, "枚举 GATT 服务")
-                        except Exception:
-                            if mode == BluetoothCacheMode.UNCACHED:
-                                raise
-                            continue
-                        for s in res.services:
-                            if str(s.uuid).startswith("00007310"):
-                                svc = s
-                                break
-                        if svc is not None:
-                            break
+                    svc = await discover(dev.get_gatt_services_async, "services",
+                                         "00007310", 8.0)
                     if svc is None:
                         raise RuntimeError("service 7310 not found")
-                    for mode, timeout in ((BluetoothCacheMode.CACHED, 3.0),
-                                          (BluetoothCacheMode.UNCACHED, 8.0)):
-                        try:
-                            cr = await aw(svc.get_characteristics_async(mode),
-                                          timeout, "枚举 GATT 特征")
-                        except Exception:
-                            if mode == BluetoothCacheMode.UNCACHED:
-                                raise
-                            continue
-                        for c in cr.characteristics:
-                            if str(c.uuid).startswith("00007312"):
-                                ch = c
-                                break
-                        if ch is not None:
-                            break
+                    ch = await discover(svc.get_characteristics_async, "characteristics",
+                                        "00007312", 8.0)
                     if ch is None:
                         raise RuntimeError("characteristic 7312 not found")
                     fail_backoff = 1.5
-                    # 新连接的第一包可能被固件吃掉：先发个查询包热身
                     try:
                         await aw(ch.write_value_with_result_async(buf(b"\x12BAT")),
                                  4.0, "热身写入")
                     except Exception:
                         pass
                     await asyncio.sleep(0.05)
-                    # 固件不会自动停震：若上一次桥接异常退出/被强杀时马达仍在转，
-                    # 重连后必须立刻显式写全 0 帧把它停掉，否则手柄会一直震个不停。
-                    # 连发 3 帧（间隔 80ms）：
-                    #   单帧 GATT 写入收到应答也可能被固件状态机吞掉，多帧确认能纠正残留；
-                    #   仅在连接/停震瞬间补发，非周期写入，不会导致“周期性自行震动”。
-                    zero_frame = bytes((0x02, 0x08, 0, 0, 0, 0))
+                    # 固件不会自动停震：连接后连发 3 帧零帧清除可能残留的马达状态。
                     zero_ok = False
                     for i in range(6):
                         try:
@@ -912,120 +634,67 @@ class RumbleLink(threading.Thread):
                     if not zero_ok:
                         log("[震动] 连接清零未确认，主循环将持续补写零帧。")
                     with self._lock:
-                        self._out = (-1, -1)       # 就绪后强制重发当前目标值
+                        self._out = (-1, -1)
                         self._out_since = 0.0
                         self._zero_confirm = 0
                         self._zero_next = 0.0
                     self._ready = True
-                    next_stop_check = time.time()
                     self._log_state("ready", "[震动] 私有 GATT 通道就绪（7310/7312），震动可用。")
-                    if os.environ.get("JZ_HAPTIC_DEBUG"):
-                        try:
-                            cp = dev.get_connection_parameters()
-                            log("[调试] BLE 连接参数 interval=%s latency=%s timeout=%s" % (
-                                cp.connection_interval, cp.connection_latency, cp.link_timeout))
-                        except Exception as e:
-                            log("[调试] 读取 BLE 连接参数失败: %r" % (e,))
 
                     while (not self._stop.is_set()) and int(dev.connection_status) == 1:
                         now = time.time()
-                        if now >= next_stop_check:
-                            # 轮询优雅停止标志（停止桥接.vbs）：先走正常收尾流程写 0 停震
-                            next_stop_check = now + 0.25
-                            try:
-                                if os.path.exists(self.STOP_FILE):
-                                    os.remove(self.STOP_FILE)
-                                    log("[信息] 收到停止请求，正在停震并退出……")
-                                    STOP.set()
-                                    self._stop.set()
-                                    break
-                                if os.path.exists(self.ZERO_FILE):
-                                    os.remove(self.ZERO_FILE)
-                                    with self._lock:
-                                        self._game = (0, 0)
-                                        self._audio = 0.0
-                                        self._last_set = time.time()
-                                    self._zero_confirm = 3
-                                    self._zero_next = now
-                                    log("[震动] 收到紧急停震请求，连发零帧纠正固件状态。")
-                            except Exception:
-                                pass
                         with self._lock:
                             large, small = self._game
-                            last_set = self._last_set
-                            audio = self._audio
-                            audio_ts = self._audio_ts
-                            if now - last_set > RUMBLE_STALE_STOP:
-                                # 看门狗：长时间没收到游戏震动回调则停震（并清掉旧目标）
+                            if now - self._last_set > RUMBLE_STALE_STOP:
                                 if self._game != (0, 0):
                                     self._game = (0, 0)
                                     self._last_set = now
                                 large = small = 0
-                            if audio > 0.0 and now - audio_ts > AUDIO_STALE:
-                                self._audio = 0.0
-                                audio = 0.0
-                        # 线性直通：large -> 左握把，small -> 右握把，无放大/整形/脉冲拉伸
-                        wl, wr = map_rumble(large, small, audio)
+                        # 线性直通：large -> 左握把，small -> 右握把
+                        wl, wr = map_rumble(large, small)
                         pl, pr = (0, 0) if self._out[0] < 0 else self._out
-                        audio_only = (RUMBLE_CONFIG.audio_enabled and audio > 0.0
-                                      and wr > pr and wl == pl)
                         need = should_write((wl, wr), self._out, now, self._out_since,
-                                            RUMBLE_CONFIG, audio_only)
+                                            RUMBLE_CONFIG)
                         if wl or wr:
-                            # 新非零目标：取消待补发的确认零帧
                             self._zero_confirm = 0
                         elif self._zero_confirm > 0 and now >= self._zero_next:
-                            # 停震确认：Event-driven 补写 2~3 帧零帧，纠正固件丢包/
-                            # 状态机残留导致的持续震动（不是周期零帧，不会自行触发震动）
                             need = True
                         if need:
-                            frame = bytes((0x02, 0x08, wl, wr, 0x00, 0x00))
                             t_w0 = time.time()
                             try:
-                                await aw(ch.write_value_with_result_async(buf(frame)), 3.0, "震动写入")
+                                await aw(ch.write_value_with_result_async(
+                                    buf(bytes((0x02, 0x08, wl, wr, 0x00, 0x00)))), 3.0, "震动写入")
                                 cost_ms = int((time.time() - t_w0) * 1000)
                                 if cost_ms >= 80 and time.time() - self._last_slow_log >= 10.0:
                                     self._last_slow_log = time.time()
-                                    log("[诊断] GATT 震动写入耗时 %dms，BLE 链路偏慢（可能导致输入延迟）" % cost_ms)
+                                    log("[诊断] GATT 震动写入耗时 %dms，BLE 链路偏慢" % cost_ms)
                                 if wl == 0 and wr == 0 and self._zero_confirm > 0:
                                     self._zero_confirm -= 1
                                     self._zero_next = time.time() + 0.15
-                                if os.environ.get("JZ_HAPTIC_DEBUG"):
-                                    log("[调试] 震动写 L=0x%02X R=0x%02X game=(%d,%d) audio=%.2f t=%.3f prev=(0x%02X,0x%02X) 耗时=%dms 启动延迟=%dms" % (
-                                        wl, wr, large, small, audio, time.time(), pl, pr,
-                                        int((time.time() - t_w0) * 1000),
-                                        int((t_w0 - self._game_ts) * 1000) if self._game_ts else -1))
                                 self._out = (wl, wr)
                                 self._out_since = time.time()
                                 if (not (wl or wr)) and (pl or pr) and self._zero_confirm == 0:
-                                    # 从非零停震：补发 2 帧确认零帧，防固件吞掉最后一包
                                     self._zero_confirm = 2
                                     self._zero_next = time.time() + 0.12
-                                if (wl or wr) and (not (pl or pr) or time.time() - self._last_audit >= 2.0):
-                                    # 正式日志里留痕非零下发：便于判定“自行震动”是否来自桥接
-                                    self._last_audit = self._out_since
-                                    log("[震动] 下发 L=0x%02X R=0x%02X game=(%d,%d) audio=%.2f"
-                                        % (wl, wr, large, small, audio))
-                                if audio_only:
-                                    self._last_audio_write = self._out_since
+                                if wl or wr:
+                                    log("[震动] 下发 L=0x%02X R=0x%02X game=(%d,%d)"
+                                        % (wl, wr, large, small))
                             except Exception as e:
-                                # 零帧写失败必须保留“未确认”状态，让下个周期继续重试；
-                                # 否则一次丢包就会让固件留在非零震动状态直到下次事件。
+                                # 零帧写失败必须保留“未确认”状态，让下个周期继续重试
                                 if wl == 0 and wr == 0:
                                     self._out = (-1, -1)
-                                if time.time() - self._last_zero_err > 5.0:
-                                    self._last_zero_err = time.time()
+                                if time.time() - self._last_slow_log > 5.0:
+                                    self._last_slow_log = time.time()
                                     log("[震动] 写入失败（稍后重试）：%r" % (e,))
-                        # 有新目标时立即唤醒，否则最多等 20ms
                         try:
                             await asyncio.wait_for(wake.wait(), timeout=0.02)
                         except asyncio.TimeoutError:
                             pass
                         wake.clear()
+                    self._connected = False
                     if self._stop.is_set():
-                        # 退出前尽量把马达停掉
                         try:
-                            await aw(ch.write_value_with_result_async(buf(bytes((0x02, 0x08, 0, 0, 0, 0)))),
+                            await aw(ch.write_value_with_result_async(buf(zero_frame)),
                                      2.0, "停震写入")
                         except Exception:
                             pass
@@ -1039,10 +708,10 @@ class RumbleLink(threading.Thread):
                         log("[震动] RumbleLink 异常: %s" % key)
                 finally:
                     self._ready = False
+                    self._connected = False
                     self._out = (-1, -1)   # 硬件状态未知：重连后必须补写零帧确认停震
                     with self._lock:
                         self._game = (0, 0)
-                        self._audio = 0.0
                     try:
                         if sess is not None:
                             sess.maintain_connection = False
@@ -1064,6 +733,7 @@ class RumbleLink(threading.Thread):
             pass
         finally:
             self._ready = False
+            self._connected = False
             self._wake = None
             self._loop = None
             try:
@@ -1093,9 +763,7 @@ class JZBridge:
         self._rs = (0.0, 0.0)            # 右摇杆一阶低通状态
         self._rs_ts = 0.0
         self._last_rumble = (0, 0)
-        self._rumble_mode = "none"       # feature / output / none
-        self._rumble_warned = False
-        self.tray = None                 # 托盘右键模式切换请求由主循环消费
+        self.tray = None
         self.requested_mode = None
 
         if self.enable_vibration:
@@ -1105,8 +773,8 @@ class JZBridge:
                 print("[提示] 震动回调注册失败（不影响使用）：", e)
 
     # ---- 连接生命周期 ----
-    def attach(self, dev, caps=None):
-        """绑定物理手柄句柄，并按 HID 报告能力决定震动下发方式。"""
+    def attach(self, dev):
+        """绑定物理手柄句柄，并重置输入/震动状态。"""
         self.dev = dev
         self._last_rumble = (0, 0)
         self._pressed = set()
@@ -1115,35 +783,18 @@ class JZBridge:
         self._ls_ts = 0.0
         self._rs = (0.0, 0.0)
         self._rs_ts = 0.0
-        self._rumble_mode = "none"
-        if not self.enable_vibration:
-            return
-        # 非 JZ-V3N 档案：震动由 GenericRumbleLink 按档案模板负责，不走旧版 0x20 兜底
-        universal = (dp is not None and ACTIVE_PROFILE is not None
-                     and ACTIVE_PROFILE.name != "jz_v3n")
-        if universal:
-            if self.rumble_link is not None and hasattr(self.rumble_link, "attach_hid"):
-                self.rumble_link.attach_hid(dev)
-            return
-        if caps:
-            _in_len, out_len, feat_len = caps
-            if feat_len >= 3:
-                self._rumble_mode = "feature"
-            elif out_len >= 3:
-                self._rumble_mode = "output"
-        if self._rumble_mode == "none" and self.rumble_link is None and not self._rumble_warned:
-            self._rumble_warned = True
-            log("[提示] 当前蓝牙连接的 HID 接口没有可写的输出/特征报告，且私有震动通道未启用，震动不可用。")
+        if self.enable_vibration and self.rumble_link is not None \
+                and hasattr(self.rumble_link, "attach_hid"):
+            self.rumble_link.attach_hid(dev)
 
     @property
     def rumble_available(self):
-        return self.rumble_link is not None or self._rumble_mode in ("feature", "output")
+        return self.rumble_link is not None
 
     def detach(self):
         """手柄断开时：虚拟手柄归零，停掉震动，解绑句柄。"""
         self.reset()
         self.dev = None
-        self._rumble_mode = "none"
         if self.rumble_link is not None:
             try:
                 if hasattr(self.rumble_link, "detach_hid"):
@@ -1174,29 +825,11 @@ class JZBridge:
         self._last_rumble = (small, big)
         if not self.enable_vibration:
             return
-        link = self.rumble_link
-        if link is not None:
-            # 私有 GATT 通道（7312）：large/small 交给 RumbleLink 一对一线性映射到左右马达
+        if self.rumble_link is not None:
             try:
-                link.submit(big, small)
+                self.rumble_link.submit(big, small)
             except Exception:
                 pass
-            return
-        d = self.dev
-        mode = self._rumble_mode
-        if d is None or mode == "none":
-            return
-        payload = bytes([RUMBLE_ID, small, big])
-        try:
-            if mode == "feature":
-                d.send_feature_report(payload)
-            else:
-                d.write(payload)
-        except Exception as e:
-            # 该连接实际上不可写：降级为无震动，避免反复报错
-            self._rumble_mode = "none"
-            if self.verbose:
-                print(f"[震动] 下发失败（{e}），本次连接关闭震动转发。")
 
     # ---- 输入：HID 报告 -> 虚拟 Xbox 360 手柄 ----
     def apply(self, data):
@@ -1452,27 +1085,15 @@ def _consume_mode_request(bridge, tray):
 # ---------------------------------------------------------------------------
 # 运行模式
 # ---------------------------------------------------------------------------
-def _pump(h, bridge, monitor, args):
-    """读报告并转发，直到断开/休眠/句柄失效或退出。返回 (结果, 是否收到过数据)。
+def _pump(h, bridge, status_fn, args):
+    """读报告并即时转发；返回 (结果, 是否收到过数据)。
 
-    使用带超时的阻塞读取：有数据立即返回并转发（最低延迟），无数据每
-    READ_TIMEOUT_MS 醒一次做轻量检查。这里只读 monitor 的缓存状态，绝不
-    做任何 WinRT 调用，保证输入线程始终畅通。
+    输入线程只读 status_fn 缓存的链路状态，不做任何 WinRT 调用。
     """
     last_rx = time.time()
     got_data = False
     err_streak = 0
-    # 统计 HID 报告到达间隔：判断 BLE 链路是否把输入"攒着发"/卡顿
-    dbg = bool(os.environ.get("JZ_HAPTIC_DEBUG"))
-    dbg_n = 0
-    dbg_max = 0.0
-    dbg_big = 0
-    dbg_last = 0.0
-    dbg_next = time.time() + 5.0
-    diag_n = 0
-    diag_max = 0.0
-    diag_big = 0
-    diag_last = 0.0
+    diag_n, diag_max, diag_big, diag_last = 0, 0.0, 0, 0.0
     diag_next = time.time() + 30.0
     while not STOP.is_set():
         _consume_mode_request(bridge, bridge.tray)
@@ -1491,40 +1112,23 @@ def _pump(h, bridge, monitor, args):
             err_streak = 0
             got_data = True
             last_rx = time.time()
-            if dbg_last > 0.0:
-                g = last_rx - dbg_last
+            if diag_last > 0.0:
+                g = last_rx - diag_last
                 diag_n += 1
-                if g > 0.05:
-                    diag_big += 1
-                if g > diag_max:
-                    diag_max = g
-                if dbg:
-                    dbg_n += 1
-                    if g > 0.05:
-                        dbg_big += 1
-                    if g > dbg_max:
-                        dbg_max = g
-            dbg_last = last_rx
+                diag_big += g > 0.05
+                diag_max = max(diag_max, g)
+            diag_last = last_rx
             bridge.apply(data)
-            if dbg and last_rx >= dbg_next:
-                if dbg_n:
-                    log("[调试] HID 5s: n=%d max=%.0fms >50ms=%d" % (dbg_n, dbg_max * 1000, dbg_big))
-                dbg_n = 0
-                dbg_max = 0.0
-                dbg_big = 0
-                dbg_next = last_rx + 5.0
             if last_rx >= diag_next:
                 if diag_n and (diag_max > 0.05 or diag_big):
                     log("[诊断] HID 30s: n=%d max=%.0fms >50ms=%d（BLE 输入间隔偏大）"
                         % (diag_n, diag_max * 1000, diag_big))
-                diag_n = 0
-                diag_max = 0.0
-                diag_big = 0
+                diag_n, diag_max, diag_big = 0, 0.0, 0
                 diag_next = last_rx + 30.0
             continue
 
         # 无数据（超时返回）：链路已断开则转入休眠等待唤醒
-        if monitor is not None and monitor.status() is False:
+        if status_fn is not None and status_fn() is False:
             return "sleep", got_data
         # 活跃使用后突然长时间无输入、但链路仍显示已连接：可能是句柄失效
         if got_data and time.time() - last_rx > STALE_SILENCE:
@@ -1551,18 +1155,6 @@ def run_bridge(args, tray=None):
         else:
             link = RumbleLink(log_fn=lambda msg: log(msg))
             link.start()
-    # 音频触觉层：默认关闭。系统音频回环包含开黑语音、音乐、提示音等全部播放声音，
-    # 无法按进程区分来源，仅当 haptic.ini 设 [audio] enable=1 时启用（建议先做
-    # 游戏音频独立路由）。游戏 XInput 震动与此开关无关，始终正常转发。
-    # 也可用 --no-audio-haptic 或环境变量 JZ_AUDIO_HAPTIC=0 关闭。
-    audio = None
-    want_audio = (not universal) or bool(prof.audio_haptic)
-    audio_on = (link is not None
-                and want_audio
-                and hasattr(link, "submit_audio")
-                and not getattr(args, "no_audio_haptic", False)
-                and os.environ.get("JZ_AUDIO_HAPTIC", "1") != "0"
-                and HAPTIC_AUDIO_ENABLE)
     if HAPTIC_INI and not universal:
         log("[触觉] haptic.ini 生效：" + ", ".join(
             "%s=%s" % (k, v) for k, v in sorted(HAPTIC_INI.items())))
@@ -1570,14 +1162,6 @@ def run_bridge(args, tray=None):
         log("[档案] 当前设备档案：%s（输入=%s，震动=%s）%s"
             % (prof.name, prof.input, prof.rumble,
                "；" + prof.note if prof.note else ""))
-    if audio_on:
-        try:
-            from jz_audio_haptic import AudioHaptic
-            audio = AudioHaptic(link.submit_audio, log_fn=lambda msg: log(msg))
-            audio.start()
-        except Exception as e:
-            log("[音频触觉] 初始化失败（不影响其他功能）：%s" % e)
-            audio = None
     virtual_ds4 = bool(getattr(args, "ds4", False) or getattr(args, "imu", False))
     imu = None
     if getattr(args, "imu", False) and jz_imu is not None:
@@ -1608,27 +1192,32 @@ def run_bridge(args, tray=None):
         % ("DualShock 4" if virtual_ds4 else "Xbox 360"))
     _set_status(tray, "等待手柄唤醒")
 
-    # 停止标志守护轮询：BLE 断连/重连抖动时主循环进不到 GATT 写帧，
-    # 若只在主循环里查 stop.flag，停止桥接.vbs 会失效、只能强杀进程。
-    if link is not None and not universal:
-        def _watch_stop():
+    # 标志守护轮询：BLE 抖动时主循环可能进不到 GATT 写帧，统一在这里处理
+    # stop.flag（优雅停震退出）与 zero.flag（紧急停震），避免停止脚本失效。
+    if not universal:
+        def _watch_flags():
             while not STOP.is_set():
                 try:
                     if os.path.exists(RumbleLink.STOP_FILE):
                         os.remove(RumbleLink.STOP_FILE)
                         log("[信息] 收到停止请求，正在停震并退出……")
                         STOP.set()
-                        link.stop()
+                        if link is not None:
+                            link.stop()
                         return
+                    if os.path.exists(RumbleLink.ZERO_FILE):
+                        os.remove(RumbleLink.ZERO_FILE)
+                        if link is not None:
+                            log("[震动] 收到紧急停震请求，连发零帧纠正固件状态。")
+                            link.request_zero()
                 except Exception:
                     pass
                 STOP.wait(0.25)
-        threading.Thread(target=_watch_stop, daemon=True).start()
+        threading.Thread(target=_watch_flags, daemon=True).start()
 
-    monitor = None
-    if not universal or prof.ble_sleep:
-        monitor = LinkMonitor()
-        monitor.start()
+    # 链路状态直接复用震动通道的检查结果，无需额外 WinRT 设备与轮询线程
+    status_fn = (lambda: link.connected if hasattr(link, "connected") else None) \
+        if link is not None else None
     col01_mon = None
     if not universal and find_col01_device() is not None:
         col01_mon = Col01Monitor(bridge)
@@ -1661,17 +1250,9 @@ def run_bridge(args, tray=None):
                 continue
 
             addr = _addr_from_dev(dev)
-            if monitor is not None:
-                monitor.set_addr(addr)
             if link is not None and hasattr(link, "set_addr"):
                 link.set_addr(addr)
-            conn = True
-            if monitor is not None:
-                conn = monitor.status()
-                if conn is None and addr is not None:
-                    # 后台线程首次查询尚未完成，稍等片刻取结果
-                    STOP.wait(0.2)
-                    conn = monitor.status()
+            conn = status_fn() if status_fn is not None else None
             if conn is False:
                 # 设备节点还在但 BLE 链路没连上（手柄休眠）：静默等待，不要反复打开句柄
                 if not announced_wait:
@@ -1700,8 +1281,7 @@ def run_bridge(args, tray=None):
                 else:
                     log("[警告] 无法解析 HID 描述符，输入可能无法映射；"
                         "请用 probe_device.py --dump 检查。")
-            caps = hid_report_caps(dev)
-            bridge.attach(h, caps)
+            bridge.attach(h)
             log("[已连接] %s 手柄；开始桥接。" % dev_name)
             _set_status(tray, "已连接 · " + dev_name)
             announced_wait = False
@@ -1717,7 +1297,7 @@ def run_bridge(args, tray=None):
                 bridge.rumble(0, 0)
                 log("[自检] 已发送震动自检帧。")
 
-            result, got_data = _pump(h, bridge, monitor, args)
+            result, got_data = _pump(h, bridge, status_fn, args)
 
             bridge.detach()
             try:
@@ -1755,12 +1335,6 @@ def run_bridge(args, tray=None):
             import traceback
             log("[错误] 主循环异常，已恢复：" + traceback.format_exc().replace("\n", " | "))
             STOP.wait(0.5)
-    if audio is not None:
-        try:
-            audio.stop()
-            audio.join(timeout=1.0)
-        except Exception:
-            pass
     if link is not None:
         try:
             link.submit(0, 0)
@@ -1772,8 +1346,6 @@ def run_bridge(args, tray=None):
             link.join(timeout=1.0)
         except Exception:
             pass
-    if monitor is not None:
-        monitor.stop()
     if col01_mon is not None:
         col01_mon.stop()
     if imu is not None and hasattr(imu, "stop"):
@@ -1844,9 +1416,7 @@ def main():
     parser.add_argument("--probe", metavar="VID:PID", help="探测指定手柄的 HID 描述符与实时报告")
     parser.add_argument("--no-xbox", action="store_true", help="校准模式：只打印原始 HID 报告")
     parser.add_argument("--no-vibration", action="store_true", help="关闭震动转发")
-    parser.add_argument("--no-audio-haptic", action="store_true",
-                        help="关闭系统音频驱动的触觉（DualSenseX 式音频震动）")
-    parser.add_argument("--rumble-test", action="store_true", help="连接后震动 0.5 秒自检")
+    parser.add_argument("--rumble-test", action="store_true", help="连接后震动自检")
     parser.add_argument("--verbose", action="store_true", help="打印更多调试信息")
     parser.add_argument("--log", default=None, help="日志文件（无窗口运行时使用）")
     parser.add_argument("--no-tray", action="store_true", help="不显示右下角托盘图标（纯后台）")

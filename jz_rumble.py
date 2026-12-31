@@ -32,15 +32,11 @@ DEFAULTS = {
     "start_input": 110,
     "deadband": 6,
     "min_interval": 0.08,
-    "audio_enable": 0,
-    "audio_gain": 1.0,
-    "audio_deadband": 14,
-    "audio_min_interval": 0.12,
 }
 
 
 class RumbleConfig:
-    """震动参数；从同目录 haptic.ini 的 [rumble] / [audio] 读取，缺项用默认值。"""
+    """震动参数；从同目录 haptic.ini 的 [rumble] 读取，缺项用默认值。"""
 
     def __init__(self, path=None):
         for k, v in DEFAULTS.items():
@@ -72,24 +68,15 @@ class RumbleConfig:
             apply("start_input", "rumble", "start_input", 0, 255, True)
             apply("deadband", "rumble", "deadband", 0, 20, True)
             apply("min_interval", "rumble", "min_interval", 0.0, 0.5)
-            # 兼容旧的 [audio] 段
-            apply("audio_enable", "audio", "enable", 0, 1, True)
-            apply("audio_gain", "audio", "gain", 0.2, 2.0)
-            apply("audio_deadband", "audio", "deadband", 0, 40, True)
-            apply("audio_min_interval", "audio", "min_interval", 0.0, 0.5)
         except Exception:
             pass
 
-    @property
-    def audio_enabled(self):
-        return bool(self.audio_enable)
-
     def summary(self):
         return ("gain=%.2f left=%.2f right=%.2f start_input=%d deadband=%d "
-                "min_interval=%.2f motor_on=0x%02X audio=%s" % (
+                "min_interval=%.2f motor_on=0x%02X" % (
                     self.gain, self.left_gain, self.right_gain,
                     self.start_input, self.deadband, self.min_interval,
-                    MOTOR_ON_BYTE, "开" if self.audio_enabled else "关"))
+                    MOTOR_ON_BYTE))
 
 
 RUMBLE_CONFIG = RumbleConfig()
@@ -115,26 +102,15 @@ def _drive(value, gain, start_input=None):
     return min(255, MOTOR_ON_BYTE + int(round((255 - MOTOR_ON_BYTE) * t)))
 
 
-def map_rumble(large, small, audio=0.0, cfg=None):
-    """XInput (large, small) → 本机 (左握把, 右握把) 驱动字节。
-
-    large 一对一到左握把（强/快），small 一对一到右握把（弱/沉）；
-    可选音频触觉层只叠加到右握把，默认关闭。
-    """
+def map_rumble(large, small, cfg=None):
+    """XInput (large, small) → 本机 (左握把, 右握把) 驱动字节。"""
     cfg = cfg or RUMBLE_CONFIG
-    g = cfg.gain
-    start = cfg.start_input
-    wl = _drive(large, g * cfg.left_gain, start)
-    wr = _drive(small, g * cfg.right_gain, start)
-    if cfg.audio_enabled and audio > 0.0:
-        a = _drive(audio * 255.0, g * cfg.audio_gain, start)
-        a = a & ~0x03   # 量化到 4 字节步进，减少音频抖动写入
-        if a > wr:
-            wr = a
-    return wl, wr
+    g, start = cfg.gain, cfg.start_input
+    return (_drive(large, g * cfg.left_gain, start),
+            _drive(small, g * cfg.right_gain, start))
 
 
-def should_write(want, prev, now, out_since, cfg=None, audio_only=False):
+def should_write(want, prev, now, out_since, cfg=None):
     """决定是否写这一帧：边沿立即写；非边沿受死区与最小间隔约束。"""
     cfg = cfg or RUMBLE_CONFIG
     wl, wr = want
@@ -149,8 +125,4 @@ def should_write(want, prev, now, out_since, cfg=None, audio_only=False):
         return True
     if now - out_since < cfg.min_interval:
         return False
-    deadband = (cfg.audio_deadband if audio_only else cfg.deadband)
-    min_interval = (cfg.audio_min_interval if audio_only else cfg.min_interval)
-    if audio_only and now - out_since < min_interval:
-        return False
-    return max(abs(wl - pl), abs(wr - pr)) >= deadband
+    return max(abs(wl - pl), abs(wr - pr)) >= cfg.deadband

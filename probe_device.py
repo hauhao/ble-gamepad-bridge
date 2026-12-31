@@ -153,8 +153,6 @@ def write_template(dev, profile, path):
         "priority = 110",
         "input = hid",
         "rumble = %s" % (profile.rumble if profile.rumble != "none" else "none"),
-        "erm_curve = 0",
-        "audio_haptic = 0",
         "note = 由 probe_device.py 生成，请按实测帧补全",
     ]
     if profile.rumble == "hid":

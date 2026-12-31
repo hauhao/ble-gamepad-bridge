@@ -2,8 +2,8 @@
 """通用手柄设备档案、HID 描述符解析与震动适配层。
 
 设计目标：
-    让 jz_bridge.py 支持标准 HID 游戏手柄桥接为虚拟 Xbox 360，
-    同时保留 JZ-V3N 的专用解析与震动路径。
+    让 jz_bridge.py 从"只认京造 JZ-V3N"变成"任何标准 HID 游戏手柄都能桥接为
+    虚拟 Xbox 360"，同时保证 JZ-V3N 走完全未改动的第八版专用路径。
 
 分层：
     1. Profile：设备档案（VID/PID、输入解析方式、震动通道与帧模板、触觉策略）。
@@ -17,7 +17,7 @@
        或私有 GATT 写特征），只做去抖/限流/退出清零，不套用 JZ-V3N 的
        ERM 0x70 起转曲线。
 
-参考的公开协议资料：
+参考协议来源（2026-12-30 检索）：
     SDL_hidapi_xboxone.c / SDL_hidapi_ps4.c / SDL_hidapi_ps5.c /
     SDL_hidapi_switch.c / Chromium device/gamepad/xbox_controller_mac.mm /
     OpenDS docs/guides/protocol.md / Linux hid-nintendo.c
@@ -113,13 +113,8 @@ class Profile:
         self.crc_bt = int(kw.get("crc_bt", 0))
         self.seq_off = int(kw.get("seq_off", -1))
 
-        # 触觉策略：erm_curve=1 用 JZ-V3N 的 dB 曲线/瞬态整形/音频触觉；
-        #           0 = 直接把 XInput 大/小马达值映射到帧模板（通用手柄）
-        self.erm_curve = int(kw.get("erm_curve", 0))
-        self.audio_haptic = int(kw.get("audio_haptic", 0))
         self.gain = float(kw.get("gain", 1.0))
         self.native_skip = int(kw.get("native_skip", 0))
-        self.ble_sleep = int(kw.get("ble_sleep", 1))  # 是否需要 WinRT BLE 链路监测
         self.note = kw.get("note", "")
 
         # 手工输入布局（input=manual 时）；也用于覆盖自动解析的按钮映射
@@ -158,7 +153,7 @@ class Profile:
 
 
 def _builtin_profiles():
-    """内置档案。JZ-V3N 为专用默认档案；其余为公开协议模板。"""
+    """内置档案。JZ-V3N 保持第八版全部参数；其余为可验证的公开协议模板。"""
     p = {}
 
     p["jz_v3n"] = Profile(
@@ -169,8 +164,8 @@ def _builtin_profiles():
         gatt_chr="00007312-0000-1000-8000-00805f9b34fb",
         gatt_warmup="12BAT", gatt_clear_count=2,
         frame="02 08 {l:02X} {r:02X} 00 00",
-        erm_curve=1, audio_haptic=1, ble_sleep=1,
-        note="京东京造 JZ-V3N / 同 20BC:505E BLE 手柄（默认档案）",
+        
+        note="京东京造 JZ-V3N / 同 20BC:505E 小米系 BLE 手柄（第八版定稿）",
     )
 
     p["xbox_one_bt"] = Profile(
@@ -178,7 +173,7 @@ def _builtin_profiles():
         vid="045E", priority=60,
         input="hid", rumble="hid", hid_rumble_mode="output",
         frame="03 0F 00 00 {l:02X} {r:02X} FF 00 EB",
-        native_skip=1, ble_sleep=0,
+        native_skip=1,
         note="Xbox One S / Series X|S 蓝牙 HID（原生 XInput，默认跳过；SDL 协议）",
     )
 
@@ -191,7 +186,7 @@ def _builtin_profiles():
         "ds4_bt",
         vid="054C", pid="09CC", priority=60,
         input="hid", rumble="hid", hid_rumble_mode="output",
-        frame=" ".join(ds4_tpl), crc_bt=1, ble_sleep=0,
+        frame=" ".join(ds4_tpl), crc_bt=1,
         button_map={1: "X", 2: "A", 3: "B", 4: "Y", 5: "LB", 6: "RB",
                     7: "BACK", 8: "START", 9: "L3", 10: "R3", 11: "GUIDE"},
         note="DualShock 4 蓝牙（0x11 + CRC32；SDL 协议）",
@@ -207,7 +202,7 @@ def _builtin_profiles():
         vid="054C", pid="0CE6", priority=60,
         input="hid", rumble="hid", hid_rumble_mode="output",
         frame=" ".join(ds5_tpl), crc_bt=1, seq_off=1,
-        native_skip=1, ble_sleep=0,
+        native_skip=1,
         button_map={1: "X", 2: "A", 3: "B", 4: "Y", 5: "LB", 6: "RB",
                     7: "BACK", 8: "START", 9: "L3", 10: "R3", 11: "GUIDE"},
         note="DualSense 蓝牙（0x31 + seq + CRC32；Windows 原生 XInput，默认跳过）",
@@ -219,7 +214,7 @@ def _builtin_profiles():
         vid="057E", pid="2009", priority=50,
         input="hid", rumble="hid", hid_rumble_mode="output",
         frame="10 {seq:02X} 00 01 40 40 {l:02X} 01 40 40" + " 00" * 39,
-        seq_off=1, ble_sleep=0,
+        seq_off=1,
         button_map={1: "B", 2: "A", 3: "Y", 4: "X", 5: "LB", 6: "RB",
                     7: "BACK", 8: "START", 9: "L3", 10: "R3", 11: "GUIDE"},
         note="Switch Pro 蓝牙（仅示意：HD 震动幅度需查表编码，见 SDL_hidapi_switch.c）",
@@ -227,7 +222,7 @@ def _builtin_profiles():
 
     p["generic_hid"] = Profile(
         "generic_hid",
-        priority=1, input="hid", rumble="none", ble_sleep=0,
+        priority=1, input="hid", rumble="none",
         note="通用兜底：HID 描述符自动解析按键/摇杆；震动需按探测结果在 devices.ini 配置",
     )
     return p
@@ -241,8 +236,8 @@ def load_profiles():
     out = {k: Profile(k, **{a: getattr(v, a) for a in (
         "vid", "pid", "product_contains", "priority", "input", "rumble",
         "gatt_svc", "gatt_chr", "gatt_warmup", "gatt_clear_count", "frame",
-        "hid_rumble_mode", "crc_bt", "seq_off", "erm_curve", "audio_haptic",
-        "gain", "native_skip", "ble_sleep", "note", "button_map")})
+        "hid_rumble_mode", "crc_bt", "seq_off",
+        "gain", "native_skip", "note", "button_map")})
         for k, v in BUILTIN_PROFILES.items()}
     path = os.path.join(HERE, "devices.ini")
     if os.path.exists(path):
@@ -673,12 +668,17 @@ class GenericRumbleLink(threading.Thread):
         self._out = None
         self._seq = 0
         self._ready = False
+        self._connected = None
         self._min_interval = 0.04
         self._deadband = 3
 
     @property
     def available(self):
         return self._ready
+
+    @property
+    def connected(self):
+        return self._connected
 
     def set_addr(self, addr):
         with self._lock:
@@ -771,7 +771,8 @@ class GenericRumbleLink(threading.Thread):
                 dev = sess = ch = None
                 try:
                     dev = await aw(BluetoothLEDevice.from_bluetooth_address_async(addr), 5.0, "打开设备")
-                    if dev is None or int(dev.connection_status) != 1:
+                    self._connected = (dev is not None and int(dev.connection_status) == 1)
+                    if not self._connected:
                         raise RuntimeError("未连接")
                     await asyncio.sleep(0.3)
                     sess = await aw(GattSession.from_device_id_async(dev.bluetooth_device_id),
@@ -826,8 +827,10 @@ class GenericRumbleLink(threading.Thread):
                             except Exception:
                                 raise
                         await asyncio.sleep(0.04)
+                    self._connected = False
                 except Exception as e:
                     self._ready = False
+                    self._connected = False
                     if not self._stop.is_set():
                         self._log_fn("[震动] 通道等待重连：%s" % e)
                     await asyncio.sleep(1.0)

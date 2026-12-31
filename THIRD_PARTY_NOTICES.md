@@ -6,7 +6,7 @@
 
 以下文件为本项目独立编写的原创代码/配置/文档，**未复制第三方项目源码**：
 
-- `jz_bridge.py`、`device_profiles.py`、`jz_audio_haptic.py`、`probe_device.py`
+- `jz_bridge.py`、`jz_rumble.py`、`device_profiles.py`、`probe_device.py`
 - `haptic.ini`、`devices.ini`、`requirements.txt`
 - `install.bat`、`run.bat`、`calibrate.bat`、`启动桥接.vbs`、`停止桥接.vbs`
 - 托盘图标由 `jz_bridge.py` 使用 Pillow 运行时绘制，未使用外部图标素材
@@ -19,8 +19,6 @@
 | hidapi | 0.16.0 | BSD-3-Clause / GPLv3 / HIDAPI 原许可（上游三选一） | HID 枚举与报告读写 | https://github.com/trezor/cython-hidapi ; https://github.com/libusb/hidapi |
 | pystray | 0.19.5 | LGPLv3 | 系统托盘图标与菜单 | https://github.com/moses-palmer/pystray |
 | Pillow | 13.0.0 | MIT-CMU | 托盘图标绘制 | https://github.com/python-pillow/Pillow |
-| SoundCard | 0.4.6 | BSD-3-Clause | 系统音频回环采集 | https://github.com/bastibe/SoundCard |
-| NumPy | 2.6.0 | BSD-3-Clause | 音频频段分析 | https://github.com/numpy/numpy |
 | winrt-runtime / winrt-Windows.Devices.Bluetooth / winrt-Windows.Devices.Bluetooth.GenericAttributeProfile / winrt-Windows.Devices.Bluetooth.Advertisement / winrt-Windows.Foundation / winrt-Windows.Foundation.Collections / winrt-Windows.Storage.Streams | 4.x | MIT | Windows BLE 链路状态监测与 GATT 写入 | https://github.com/pybricks/pywinrt （Microsoft Corporation、David Lechner） |
 
 关于 LGPLv3 依赖 `pystray`：本项目仅声明依赖并由用户通过 pip 安装，**不在仓库中分发该库副本**；程序只使用 `Icon`、`Menu`、`MenuItem` 三个公开接口，未修改该库，用户可自行安装任意兼容版本替换。
@@ -39,7 +37,6 @@
 - Chromium `device/gamepad`（https://chromium.googlesource.com/chromium/src/+/main/device/gamepad/），BSD-3-Clause
 - OpenDS 协议文档（https://github.com/OpenDS/OpenDS）
 - Linux `hid-nintendo` 驱动文档（https://www.kernel.org/），GPLv2
-- 通用音频触觉 DSP 方法（低频带通、自适应噪声门限、冲击检测等），参考公开技术资料后独立实现
 
 上述资料仅用于了解公开协议字段、帧结构与通用信号处理方法；本项目没有复制其源代码，也不受其 copyleft 条款约束（因未包含其代码）。
 

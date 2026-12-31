@@ -7,7 +7,7 @@ Windows 蓝牙手柄桥接工具：把京东京造 JZ-V3N（`20BC:505E`）等 BL
 - 虚拟 Xbox 360 / DualShock 4 切换：右下角托盘图标右键 →「模拟模式」，即时生效。
 - 按键、十字键、双摇杆、线性扳机（0~255 模拟量）实时转发；左右摇杆逐轴线性死区重映射。
 - 震动：XInput `large` / `small` 一对一线性映射到左右握把马达，边沿立即下发、仅在变化时写帧。
-- 连接管理：后台监测真实 BLE 链路状态，休眠静默等待、唤醒自动接回；输入线程不执行 WinRT 调用。
+- 连接管理：直接复用震动通道的 BLE 链路状态判断，休眠静默等待、唤醒自动接回；输入线程不执行 WinRT 调用。
 - 安全停震：连接清零、停震确认帧、紧急停震文件 `zero.flag`、看门狗超时停震。
 - 单实例保护、托盘状态显示与日志（`jz_bridge.log`）。
 - 通用设备档案（`devices.ini` + `device_profiles.py`）与探测工具 `probe_device.py`。
@@ -16,7 +16,7 @@ Windows 蓝牙手柄桥接工具：把京东京造 JZ-V3N（`20BC:505E`）等 BL
 
 - Windows 10 / 11，蓝牙适配器（支持 BLE）
 - [ViGEmBus](https://github.com/ViGEm/ViGEmBus) 驱动
-- Python 3.10+，依赖见 `requirements.txt`（`hidapi`、`vgamepad`、`pywinrt` 相关包、`pystray`、`Pillow`、`numpy` 等）
+- Python 3.10+，依赖见 `requirements.txt`（`hidapi`、`vgamepad`、`pywinrt` 相关包、`pystray`、`Pillow`）
 
 ```bash
 pip install -r requirements.txt
@@ -72,9 +72,6 @@ start_input = 110     # 起震门槛（0~255），低于该值静默
 deadband = 6          # 驱动字节变化死区
 min_interval = 0.08   # 非边沿最小写入间隔（秒）
 
-[audio]
-enable = 0            # 系统音频触觉，默认关闭
-
 [input]
 stick_deadzone = 0.07          # 左摇杆逐轴死区
 stick_gamma = 1.0              # 左摇杆响应指数（1.0 严格线性）
@@ -107,7 +104,6 @@ A: 右键托盘图标 →「退出」，或双击 `停止桥接.vbs`。
 |------|------|
 | `jz_bridge.py` | 核心桥接程序（HID 输入、GATT 震动、托盘、模式切换） |
 | `jz_rumble.py` | 震动映射内核（线性直通、写入去抖、起震门槛） |
-| `jz_audio_haptic.py` | 可选系统音频触觉层（默认关闭） |
 | `jz_imu.py` | DS4 模拟体感模块 |
 | `device_profiles.py` / `devices.ini` | 通用设备档案与 HID 描述符解析 |
 | `probe_device.py` | 新设备探测工具 |

@@ -54,6 +54,11 @@ try:
 except ImportError:
     jz_imu = None
 
+try:
+    import jz_game_profiles as gp
+except ImportError:
+    gp = None
+
 
 # ---------------------------------------------------------------------------
 # 常量
@@ -825,6 +830,8 @@ class JZBridge:
         self._last_rumble = (small, big)
         if not self.enable_vibration:
             return
+        if gp is not None:
+            gp.observe(big, small)
         if self.rumble_link is not None:
             try:
                 self.rumble_link.submit(big, small)
@@ -1158,6 +1165,12 @@ def run_bridge(args, tray=None):
     if HAPTIC_INI and not universal:
         log("[触觉] haptic.ini 生效：" + ", ".join(
             "%s=%s" % (k, v) for k, v in sorted(HAPTIC_INI.items())))
+    if not universal and gp is not None:
+        mgr = gp.init(RUMBLE_CONFIG, log_fn=log)
+        if mgr is not None and mgr.enabled:
+            log("[触觉] 游戏震动档案自动识别已启用（%d 款逐游戏规则 / %d 条精确进程 / %d 类画像 / %d 条已学习）"
+                % (len(gp.TITLE_INDEX), len(gp.EXACT_PROFILES),
+                   len(gp.CATEGORIES), len(mgr.learned)))
     if universal:
         log("[档案] 当前设备档案：%s（输入=%s，震动=%s）%s"
             % (prof.name, prof.input, prof.rumble,
@@ -1198,6 +1211,8 @@ def run_bridge(args, tray=None):
         def _watch_flags():
             while not STOP.is_set():
                 try:
+                    if gp is not None:
+                        gp.poll()
                     if os.path.exists(RumbleLink.STOP_FILE):
                         os.remove(RumbleLink.STOP_FILE)
                         log("[信息] 收到停止请求，正在停震并退出……")
